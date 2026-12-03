@@ -281,6 +281,10 @@ def runtime_contract(cfg):
         if cfg.reference_profile:
             contract['reference_learning'] = dict(profile=cfg.reference_profile,
                 ppo=asdict(cfg.ppo))
+    # Preserve the exact schema of pre-marginal 317-channel runtime shards.
+    for net in (contract['net'], contract.get('reference_learning', {}).get('ppo', {}).get('net', {})):
+        if not net.get('marginal_identity'):
+            net.pop('marginal_identity', None)
     return contract
 
 

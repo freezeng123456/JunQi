@@ -63,6 +63,8 @@ def current_checkpoint_metadata(policy: Module | None = None) -> dict[str, Any]:
     }
     if policy is not None:
         versions = dict(policy._feature_versions)
+        if getattr(policy, "marginal", None) is not None:
+            versions["marginal_identity"] = 1
         metadata["policy_features"] = versions
         for name in ("combat", "tactical", "relational"):
             metadata[f"{name}_feature_version"] = versions.get(name, 0)

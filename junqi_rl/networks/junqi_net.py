@@ -139,6 +139,9 @@ class JunqiNetConfig:
     """If True, value head predicts N_VF_CAT bins (categorical RL).
     If False, predicts a single scalar (standard actor-critic)."""
 
+    marginal_identity: bool = False
+    """Predict unknown identities from observer facts and condition move/value tokens."""
+
     policy_features: dict[str, int] = field(default_factory=dict)
     """Optional feature IDs and exact versions; resolved once at construction."""
 
@@ -491,6 +494,14 @@ class JunqiNet(nn.Module):
             if getattr(self, spec.attribute, None) is not None:
                 raise ValueError(f"feature attribute conflicts with network: {spec.attribute}")
             setattr(self, spec.attribute, spec.build())
+        self.marginal = None
+        if cfg.marginal_identity:
+            from .public_marginal import PublicMarginal
+            if not official or self.identity_encoding != "known_only":
+                raise ValueError("Marginal identity requires the facts-only Ataraxos backbone")
+            self.marginal = PublicMarginal(NUM_ON_BOARD_CELLS)
+            self.marginal_proj = nn.Linear(12, D, bias=False)
+            nn.init.zeros_(self.marginal_proj.weight)
         # Plain tuples avoid registering the same module twice (legacy weight
         # keys and optimizer parameter order remain unchanged). No registry
         # lookup, module import, or feature-version parsing happens in forward.
@@ -558,6 +569,11 @@ class JunqiNet(nn.Module):
         # Project to embed_dim → (B, 129, D)
         cell_tokens = self.patch_proj(feat)  # type: ignore[operator]
 
+        if self.marginal is not None:
+            from .public_marginal import unknown_cells
+            with torch.no_grad():
+                posterior = self.marginal(cells).softmax(-1) * unknown_cells(cells).unsqueeze(-1)
+            cell_tokens = cell_tokens + self.marginal_proj(posterior)
         # CLS token from global vector → (B, 1, D)
         if self.uses_global_summary:
             if obs_global is None or obs_global.shape != (B, OBS_GLOBAL_DIMS):

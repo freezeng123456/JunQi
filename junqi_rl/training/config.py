@@ -329,6 +329,8 @@ _NON_CONFIG_ARGS = {"config", "extra", "resume_cli", "validate_only"}
 def validate_config(cfg: TrainConfig) -> None:
     """Fail before allocating models when a configuration is inconsistent."""
     cfg.opening.validate()
+    if cfg.net.marginal_identity and cfg.reference_profile != 'ataraxos_marginal_distributed':
+        raise ValueError("Marginal self-play must select the experimental distributed profile")
     if cfg.reference_profile:
         from .ataraxos_contract import validate_reference
         validate_reference(cfg)

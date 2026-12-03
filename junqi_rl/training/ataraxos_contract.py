@@ -33,7 +33,10 @@ REFERENCE = {
 
 
 def validate_reference(cfg):
-    if cfg.reference_profile not in ('ataraxos_v100', 'ataraxos_v100_distributed'):
+    marginal = cfg.reference_profile == 'ataraxos_marginal_distributed'
+    if cfg.net.marginal_identity != marginal or cfg.ppo.net.marginal_identity != marginal:
+        raise ValueError('Marginal identity architecture must match the reference or experimental profile')
+    if not marginal and cfg.reference_profile not in ('ataraxos_v100', 'ataraxos_v100_distributed'):
         raise ValueError('Unknown reference profile')
     errors=[]
     world = cfg.distributed_world_size if cfg.reference_profile.endswith('_distributed') else 1

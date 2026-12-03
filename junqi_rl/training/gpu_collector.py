@@ -693,6 +693,7 @@ def collect_rollout_gpu_v2(
     autocast_dtype=None,  # torch.dtype; defaults to bfloat16 below
     act_chunk_size: int = 0,
     on_observation=None,
+    on_public_observation=None,
     game_progress=None,
 ):
     """Zero-CPU hot-path rollout collector.
@@ -803,6 +804,8 @@ def collect_rollout_gpu_v2(
 
         if on_observation is not None:
             on_observation(rollout_world=rollout_world, acting_t=acting_t, step=t)
+        if on_public_observation is not None:
+            on_public_observation(rollout_world=rollout_world, acting_t=acting_t, spatial=obs_sp_t, step=t)
 
         # ---- Legal mask (GPU kernel, canonical frame, zero CPU) -------------
         lm_t = rollout_world.legal_mask_canonical_torch_device(acting_t)  # (N, 16641) bool

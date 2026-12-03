@@ -663,15 +663,25 @@ def train(cfg: TrainConfig) -> None:
                   f"refresh_every={cfg.belief.refresh_every}, "
                   f"warmup_rollouts={cfg.belief.warmup_rollouts}")
 
+    marginal_supervisor = None
+    if cfg.net.marginal_identity:
+        from junqi_rl.training.public_marginal import MarginalSupervisor
+        marginal_supervisor = MarginalSupervisor(trainer.policy)
+        belief_trainer = marginal_supervisor
+
     # ---- Resume ----
     start_rollout = 0
     resume_sd = None
+    restore_cfg = cfg
     if cfg.resume:
         if is_rank0:
             print(f"[train] Resuming from {cfg.resume}")
         # Optimizer loading places moments on each parameter's device while
         # retaining the CPU scalar counters used by non-capturable AdamW.
         resume_sd = torch.load(cfg.resume, map_location="cpu", weights_only=False)
+        if marginal_supervisor is not None and resume_sd.get("train_cfg", {}).get("reference_profile") == "ataraxos_v100_distributed":
+            from junqi_rl.training.public_marginal import fork_reference
+            restore_cfg = fork_reference(trainer, cfg, resume_sd)
         trainer.load_state_dict(resume_sd)
         if arr_trainer is not None and "arrangement" in resume_sd:
             arr_sd = resume_sd["arrangement"]
@@ -680,6 +690,8 @@ def train(cfg: TrainConfig) -> None:
                 print("[train] Resumed ArrangementNet state")
         elif arr_trainer is not None and is_rank0:
             print("[train] Resume checkpoint has no ArrangementNet state; starting arr fresh")
+        if marginal_supervisor is not None and restore_cfg is cfg and "belief" not in resume_sd:
+            raise ValueError("Marginal resume requires the saved supervised optimizer")
         if belief_trainer is not None and "belief" in resume_sd:
             belief_trainer.load_state_dict(resume_sd["belief"])
             if is_rank0:
@@ -775,7 +787,7 @@ def train(cfg: TrainConfig) -> None:
                     trim_journals(cfg.save_dir, start_rollout)
                 dist.barrier()
             legacy_environment_steps = restore_runtime(
-                runtime, env, game_progress, rng, cfg, arr_buffer=arr_buffer,
+                runtime, env, game_progress, rng, restore_cfg, arr_buffer=arr_buffer,
                 rollout_buffer=rollout)
             restored_world = True
             print(f"[games] Restored live games and RNG; rank completed={game_progress.completed_games}")
@@ -1004,6 +1016,8 @@ def train(cfg: TrainConfig) -> None:
                 needs_arr_snapshot_refresh = True
             if belief_sampler is not None and _collect is collect_rollout_gpu_v2:
                 kwargs["on_observation"] = belief_sampler
+            if marginal_supervisor is not None:
+                kwargs["on_public_observation"] = marginal_supervisor.collect
             elif belief_enabled and _collect is collect_rollout_gpu_v2:
                 # Reveal tracker needs the same env_arr_snapshot the arr
                 # callback reads. `env_arr_snapshot` is built just above
@@ -1041,6 +1055,8 @@ def train(cfg: TrainConfig) -> None:
         # ---- PPO update ----
         t0 = time.time()
         metrics = trainer.train_epoch(rollout, rng=rng)
+        if marginal_supervisor is not None:
+            metrics.update(marginal_supervisor.update())
         t_train = time.time() - t0
         final_rollout = rollout_idx + 1
         if game_progress is not None:
