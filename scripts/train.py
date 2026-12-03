@@ -769,6 +769,7 @@ def train(cfg: TrainConfig) -> None:
 
     game_progress = None
     completed_games = 0
+    completed_games_before_journal = 0
     global_progress = None
     eval_rng_state = None
     restored_world = False
@@ -802,6 +803,9 @@ def train(cfg: TrainConfig) -> None:
             game_progress.lineage_id = distributed.objects(game_progress.lineage_id)[0]
         global_progress = distributed.merge_summaries(distributed.objects(game_progress.summary()))
         completed_games = global_progress['completed_games']
+        if cfg.track_first_policy and is_rank0:
+            from junqi_rl.training.first_move_metrics import journal_start
+            completed_games_before_journal = journal_start(cfg.save_dir, completed_games)
         trainer.runtime_state_provider = lambda: capture_runtime(
             env, game_progress, rng, cfg, legacy_environment_steps, saved_rng=eval_rng_state,
             arr_buffer=arr_buffer, rollout_buffer=rollout)
@@ -1087,6 +1091,8 @@ def train(cfg: TrainConfig) -> None:
                 total_environment_steps=legacy_environment_steps * world_size + global_progress['tracked_environment_steps'],
                 elapsed_s=logger.elapsed())
             if is_rank0:
+                if cfg.track_first_policy:
+                    progress_row["completed_games_before_journal"] = completed_games_before_journal
                 with open(os.path.join(cfg.save_dir, "game_progress.jsonl"), "a") as out:
                     out.write(json.dumps(progress_row) + "\n")
             game_target_reached = completed_games >= cfg.target_completed_games
@@ -1326,7 +1332,8 @@ def train(cfg: TrainConfig) -> None:
                     if cfg.track_first_policy:
                         from junqi_rl.training.first_move_metrics import write_milestone
                         write_milestone(cfg.save_dir, ckpt_path, completed_games,
-                            (completed_games // cfg.save_every_games) * cfg.save_every_games)
+                            (completed_games // cfg.save_every_games) * cfg.save_every_games,
+                            completed_games_before_journal=completed_games_before_journal)
                 # Log config text once on first save
                 if rollout_idx + 1 == cfg.save_every:
                     with open(cfg_path) as f:

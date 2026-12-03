@@ -1,10 +1,13 @@
 import copy
+import json
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from junqi_rl.training.first_move_metrics import POLICY_FIELDS, policy_statistics, summarize_games
+from junqi_rl.training.first_move_metrics import (
+    POLICY_FIELDS, journal_start, policy_statistics, summarize_games, write_milestone,
+)
 from junqi_rl.training.game_progress import GameProgress
 
 
@@ -99,3 +102,30 @@ def test_diagnostics_do_not_change_network_actions_or_rng():
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert net._last_first_policy_stats.shape == (2, 10)
     assert net._last_first_policy_stats.isfinite().all()
+
+
+@pytest.mark.parametrize("previous", [0, 18_000_474])
+def test_milestone_counts_only_games_in_the_local_journal(tmp_path, previous):
+    assert journal_start(tmp_path, previous) == previous
+    progress = tmp_path / "game_progress.jsonl"
+    first = dict(rollout=10, completed_games=previous + 1)
+    progress.write_text(json.dumps(first) + "\n")
+    rows = [
+        dict(lineage_id="test", game_id=i, ending_rollout=10 + i, first_action=129 + i)
+        for i in range(2)
+    ]
+    journal = tmp_path / "training_games.jsonl"
+    journal.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert journal_start(tmp_path, previous + 2) == previous
+
+    first["completed_games_before_journal"] = previous
+    progress.write_text(json.dumps(first) + "\n")
+    assert journal_start(tmp_path, previous + 2) == previous
+    args = (tmp_path, "checkpoint.pt", previous + 2, previous + 2)
+    result = write_milestone(*args, completed_games_before_journal=previous)
+    assert result["completed_games"] == previous + 2
+    assert result["recorded_games"] == 2
+    assert result["cumulative"]["sources"]["counts"] == {1: 2}
+    journal.write_text(json.dumps(rows[0]) + "\n")
+    with pytest.raises(ValueError, match="record count"):
+        write_milestone(*args, completed_games_before_journal=previous)

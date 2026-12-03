@@ -65,16 +65,47 @@ def summarize_games(records):
         sampled_two_action_concentration=bool(len(valid) >= 1000 and actions["top2"] >= .90))
 
 
-def write_milestone(save_dir, checkpoint, completed_games, milestone):
+def journal_start(save_dir, completed_games):
+    """Return the completed-game count before the first rollout in this directory."""
+    root = Path(save_dir)
+    progress = root / "game_progress.jsonl"
+    if not progress.exists() or not progress.stat().st_size:
+        return completed_games
+    with progress.open() as handle:
+        first = json.loads(handle.readline())
+    if "completed_games_before_journal" in first:
+        start = first["completed_games_before_journal"]
+    else:
+        # Existing logs predate the offset. The oldest progress entry includes
+        # exactly the games with this ending rollout in the local journal.
+        n_first = 0
+        journal = root / "training_games.jsonl"
+        if journal.exists():
+            with journal.open() as handle:
+                for line in handle:
+                    rollout = json.loads(line)["ending_rollout"]
+                    if rollout > first["rollout"]:
+                        break
+                    if rollout != first["rollout"]:
+                        raise ValueError("first-move journal precedes first progress rollout")
+                    n_first += 1
+        start = first["completed_games"] - n_first
+    if not 0 <= start <= completed_games:
+        raise ValueError("first-move journal starts outside completed-game history")
+    return start
+
+
+def write_milestone(save_dir, checkpoint, completed_games, milestone, *, completed_games_before_journal=0):
     root = Path(save_dir)
     with (root / "training_games.jsonl").open() as handle:
         records = [json.loads(line) for line in handle if line.strip()]
-    if len(records) != completed_games:
+    if len(records) != completed_games - completed_games_before_journal:
         raise ValueError("first-move record count does not match completed games")
     if len({(r["lineage_id"], r["game_id"]) for r in records}) != len(records):
         raise ValueError("duplicate completed-game record")
     result = dict(schema="junqi.actual-opening-milestone.v1", milestone=milestone,
         completed_games=completed_games, checkpoint=str(checkpoint),
+        completed_games_before_journal=completed_games_before_journal, recorded_games=len(records),
         cumulative=summarize_games(records), recent_1000=summarize_games(records[-1000:]),
         recent_5000=summarize_games(records[-5000:]))
     path = root / f"first_move_{milestone:06d}.json"
