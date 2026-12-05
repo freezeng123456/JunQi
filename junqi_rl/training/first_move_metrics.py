@@ -6,6 +6,8 @@ import json
 import math
 from pathlib import Path
 
+RECENT_GAME_LIMIT = 5000
+
 POLICY_FIELDS = (
     "action_entropy", "action_entropy_ratio", "action_top1", "action_top2",
     "source_entropy", "source_entropy_ratio", "source_top1", "source_top2",
@@ -95,19 +97,31 @@ def journal_start(save_dir, completed_games):
     return start
 
 
-def write_milestone(save_dir, checkpoint, completed_games, milestone, *, completed_games_before_journal=0):
+def write_milestone(save_dir, checkpoint, completed_games, milestone, *,
+                    completed_games_before_journal=0, recent_records=None):
     root = Path(save_dir)
-    with (root / "training_games.jsonl").open() as handle:
-        records = [json.loads(line) for line in handle if line.strip()]
-    if len(records) != completed_games - completed_games_before_journal:
-        raise ValueError("first-move record count does not match completed games")
+    if recent_records is None:
+        with (root / "training_games.jsonl").open() as handle:
+            records = [json.loads(line) for line in handle if line.strip()]
+        if len(records) != completed_games - completed_games_before_journal:
+            raise ValueError("first-move record count does not match completed games")
+    else:
+        records = list(recent_records)
+        if len(records) > min(completed_games, RECENT_GAME_LIMIT):
+            raise ValueError("first-move window has too many records")
     if len({(r["lineage_id"], r["game_id"]) for r in records}) != len(records):
         raise ValueError("duplicate completed-game record")
-    result = dict(schema="junqi.actual-opening-milestone.v1", milestone=milestone,
-        completed_games=completed_games, checkpoint=str(checkpoint),
-        completed_games_before_journal=completed_games_before_journal, recorded_games=len(records),
-        cumulative=summarize_games(records), recent_1000=summarize_games(records[-1000:]),
-        recent_5000=summarize_games(records[-5000:]))
+
+    result = dict(milestone=milestone, completed_games=completed_games, checkpoint=str(checkpoint),
+                  recorded_games=len(records), recent_1000=summarize_games(records[-1000:]),
+                  recent_5000=summarize_games(records[-RECENT_GAME_LIMIT:]))
+    if recent_records is None:
+        result.update(schema="junqi.actual-opening-milestone.v1",
+                      completed_games_before_journal=completed_games_before_journal,
+                      cumulative=summarize_games(records))
+    else:
+        result["schema"] = "junqi.actual-opening-window.v1"
+
     path = root / f"first_move_{milestone:06d}.json"
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")

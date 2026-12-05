@@ -1,3 +1,4 @@
+from collections import deque
 import copy
 import json
 from types import SimpleNamespace
@@ -6,7 +7,7 @@ import pytest
 import torch
 
 from junqi_rl.training.first_move_metrics import (
-    POLICY_FIELDS, journal_start, policy_statistics, summarize_games, write_milestone,
+    POLICY_FIELDS, RECENT_GAME_LIMIT, journal_start, policy_statistics, summarize_games, write_milestone,
 )
 from junqi_rl.training.game_progress import GameProgress
 
@@ -129,3 +130,17 @@ def test_milestone_counts_only_games_in_the_local_journal(tmp_path, previous):
     journal.write_text(json.dumps(rows[0]) + "\n")
     with pytest.raises(ValueError, match="record count"):
         write_milestone(*args, completed_games_before_journal=previous)
+
+
+def test_recent_opening_report_uses_only_the_bounded_window(tmp_path):
+    rows = deque(maxlen=RECENT_GAME_LIMIT)
+    rows.extend(dict(lineage_id="run", game_id=i, first_action=129 if i < 600 else 258)
+                for i in range(5500))
+    stats = write_milestone(tmp_path, "checkpoint.pt", 19_005_500, 19_000_000,
+                            recent_records=rows)
+    assert stats["schema"] == "junqi.actual-opening-window.v1"
+    assert stats["recorded_games"] == stats["recent_5000"]["games"] == RECENT_GAME_LIMIT
+    assert stats["recent_5000"]["sources"]["counts"] == {1: 100, 2: 4900}
+    assert stats["recent_1000"]["sources"]["counts"] == {2: 1000}
+    assert "cumulative" not in stats
+    assert not (tmp_path / "training_games.jsonl").exists()

@@ -356,9 +356,8 @@ def validate_config(cfg: TrainConfig) -> None:
         if cfg.fixed_setup_styles or cfg.mixed_setup:
             raise ValueError("learned arrangements cannot be combined with fixed or mixed setups")
     if cfg.track_first_policy and (not cfg.target_completed_games or
-            not cfg.write_training_games or not cfg.env.use_gpu_rollout or
-            cfg.random_opponent or cfg.ppo.torch_compile):
-        raise ValueError("track_first_policy requires completed-game GPU self-play, game JSON, and no compile")
+            not cfg.env.use_gpu_rollout or cfg.random_opponent or cfg.ppo.torch_compile):
+        raise ValueError("track_first_policy requires completed-game GPU self-play and no compile")
     resolve_policy_features(cfg.net)
     from junqi_core.observation import validate_identity_encoding
     validate_identity_encoding(cfg.net.identity_encoding, cfg.net.use_global_summary)
