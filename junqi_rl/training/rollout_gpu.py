@@ -82,8 +82,7 @@ def _rollout_advantage_keep_mask(
 
     The quantile is computed once from raw ``|A|`` at all valid positions.
     The returned mask keeps that fixed threshold across every timestep.
-    This helper is device agnostic so its tensor logic can be tested on CPU
-    even though :class:`RolloutBufferGPU` itself requires CUDA.
+    This helper is device agnostic so its tensor logic can be tested on CPU.
     """
     if advantages.shape != valid_mask.shape:
         raise ValueError(
@@ -204,8 +203,8 @@ class RolloutBufferGPU:
     All per-slot storage lives on ``device`` as torch tensors. Return
     computation is vectorized over environments and scans time in Python.
 
-    Parameters mirror :class:`RolloutBuffer`.  The only addition is that
-    ``device`` must be a CUDA device.
+    Parameters mirror :class:`RolloutBuffer`. Full observation storage also
+    accepts CPU for local reference checks. Compact simulator history needs CUDA.
     """
 
     def __init__(
@@ -330,9 +329,9 @@ class RolloutBufferGPU:
         # PPO trainer gates its policy/entropy/kl losses to policy-controlled
         # transitions via ``RolloutBatch.value_only_mask``.
         self.train_value_on_random_seats = bool(train_value_on_random_seats)
-        if self.device.type != "cuda":
+        if self.device.type != "cuda" and not (self.device.type == "cpu" and storage_mode == "full_obs"):
             raise ValueError(
-                f"RolloutBufferGPU requires a CUDA device; got {self.device}"
+                f"RolloutBufferGPU requires a CUDA device for {storage_mode}; got {self.device}"
             )
 
         N = num_envs
@@ -777,7 +776,8 @@ class RolloutBufferGPU:
         thresh = self.adv_filt_thresh
         keep = own_mask & (abs_adv >= thresh)
 
-        def _emit(idx: Tensor, vo: Tensor, row: int | None = None):
+        def _emit(idx: Tensor, vo: Tensor, row: int | None = None,
+                  global_batch_size: int | None = None):
             if idx.numel() == 0:
                 # An empty rank participates in a globally nonempty logical row.
                 yield RolloutBatch(
@@ -786,7 +786,8 @@ class RolloutBufferGPU:
                     legal_mask=torch.empty((0, FLAT_ACTION_DIM), device=dev, dtype=torch.bool),
                     actions=act[:0].long(), old_log_probs=lp[:0], advantages=policy_adv[:0],
                     returns=ret[:0], values=val[:0],
-                    adv_mask=torch.empty(0, device=dev, dtype=torch.bool), value_only_mask=vo)
+                    adv_mask=torch.empty(0, device=dev, dtype=torch.bool), value_only_mask=vo,
+                    global_batch_size=global_batch_size)
                 return
             seats_batch = seats_flat.index_select(0, idx)
             carried = getattr(self, "same_seat", False) and row is not None and row < 4
@@ -825,6 +826,7 @@ class RolloutBufferGPU:
                 adv_mask=torch.ones(idx.numel(), dtype=torch.bool, device=dev),
                 value_only_mask=vo,
                 behavior_log_probs=behavior_log_probs,
+                global_batch_size=global_batch_size,
             )
 
         def _emit_all_valid_row(t: int, policy_env: Tensor):
@@ -876,18 +878,18 @@ class RolloutBufferGPU:
             # Legacy runs retain chronological order; the official baseline
             # shuffles complete rows without changing their optimizer batches.
             if self.adv_filter_scope == "rollout":
-                # Match Ataraxos's buffer-level selection: the threshold is
-                # computed once from raw |A| over this rank's valid samples.
-                # The actor receives raw or standardised advantages as configured.
-                keep, thresh = _rollout_advantage_keep_mask(
-                    adv,
-                    own_mask,
-                    keep_rate=self.adv_filt_rate,
-                    min_thresh=self.adv_filt_thresh,
-                )
+                # The history threshold already includes the current rollout.
+                # Avoid a second local quantile and device sync in that case.
                 if getattr(self, "advantage_history", None) is not None:
                     thresh = self._history_threshold
                     keep = own_mask & (adv.abs() >= thresh)
+                else:
+                    keep, thresh = _rollout_advantage_keep_mask(
+                        adv,
+                        own_mask,
+                        keep_rate=self.adv_filt_rate,
+                        min_thresh=self.adv_filt_thresh,
+                    )
                 keep_np = keep.view(T, N).cpu().numpy()
                 rows = [
                     np.flatnonzero(row).astype(np.int64, copy=False)
@@ -925,9 +927,10 @@ class RolloutBufferGPU:
             shared_rows = distributed.active() and self.advantage_history is not None
             if shared_rows:
                 order = distributed.common_order(order, dev)
-                global_sizes = torch.tensor(sizes, device=dev, dtype=torch.long)
-                torch.distributed.all_reduce(global_sizes)
-                order = order[global_sizes.cpu().numpy()[order] > 0]
+                counts = torch.tensor(sizes, device=dev, dtype=torch.long)
+                torch.distributed.all_reduce(counts)
+                global_sizes = counts.cpu().numpy()
+                order = order[global_sizes[order] > 0]
             for t in order:
                 env_idx = rows[t]
                 if self.value_sample_scope == "all_valid":
@@ -941,7 +944,8 @@ class RolloutBufferGPU:
                 else:
                     continue
                 if self.value_sample_scope != "all_valid":
-                    yield from _emit(flat, vo, row=t)
+                    global_n = int(global_sizes[t]) if shared_rows else None
+                    yield from _emit(flat, vo, row=t, global_batch_size=global_n)
             return
 
         # --- Avoid per-call .item() syncs ---

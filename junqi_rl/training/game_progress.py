@@ -1,7 +1,7 @@
 """Completed-game accounting and single-GPU collection continuation.
 
-Terminal events are captured before auto-reset. No host sync is added to the
-per-move path; only completed rows are downloaded at a rollout boundary.
+Terminal events are captured before auto-reset. Only completed rows are
+downloaded at a rollout boundary. Opening reductions are grouped on CUDA.
 """
 from __future__ import annotations
 
@@ -55,6 +55,7 @@ class GameProgress:
         self.first_source_counts = Counter()
         self.track_first_policy = track_first_policy
         self.first_policy_stats = torch.zeros((num_envs, 10), device=self.device)
+        self._opening_window = None
 
     def begin(self, world, steps, *, reset_seed):
         revision = getattr(world, "setup_pool_revision", 0)
@@ -83,7 +84,8 @@ class GameProgress:
         if self.track_first_policy:
             self.policy_events = torch.empty((steps, self.num_envs, 10), device=self.device)
 
-    def record_action(self, actions, live, *, policy_stats=None):
+    def record_action(self, actions, live, *, policy_stats=None,
+                      behavior_log_probs=None, legal_mask=None, entropy=None):
         """Remember the first action of each live game before it advances."""
         if not hasattr(self, "first_actions"):
             self.first_actions = torch.full(
@@ -92,7 +94,19 @@ class GameProgress:
         actions = actions.to(device=self.device, dtype=torch.int64)
         live = live.to(device=self.device, dtype=torch.bool)
         fresh = live & (self.first_actions < 0)
-        if self.track_first_policy:
+        if self.track_first_policy and behavior_log_probs is not None:
+            from .first_move_metrics import OpeningPolicyWindow, selected_policy_statistics
+            if self.device.type == "cuda":
+                if self._opening_window is None:
+                    self._opening_window = OpeningPolicyWindow(
+                        self.policy_events, self.first_policy_stats, behavior_log_probs)
+                self._opening_window.add(fresh, behavior_log_probs, legal_mask, entropy)
+            else:
+                rows = fresh.nonzero().flatten()
+                if rows.numel():
+                    stats = selected_policy_statistics(behavior_log_probs, legal_mask, entropy, rows)
+                    self.first_policy_stats.index_copy_(0, rows, stats)
+        elif self.track_first_policy:
             if policy_stats is None or policy_stats.shape != self.first_policy_stats.shape:
                 raise ValueError("first policy statistics missing or wrong shape")
             self.first_policy_stats.copy_(torch.where(
@@ -117,7 +131,7 @@ class GameProgress:
             self, "first_actions",
             torch.full((self.num_envs,), -1, dtype=torch.int64, device=self.device),
         )
-        if self.track_first_policy:
+        if self.track_first_policy and self._opening_window is None:
             self.policy_events[step].copy_(self.first_policy_stats)
         self.serial.add_(fired.to(torch.int64))
 
@@ -130,10 +144,15 @@ class GameProgress:
                 torch.full_like(self.first_actions, -1),
                 self.first_actions,
             ))
-        if self.track_first_policy:
+        if self.track_first_policy and self._opening_window is None:
             self.first_policy_stats.masked_fill_(fired[:, None], 0.0)
 
     def finish(self, rollout):
+        if self._opening_window is not None:
+            if self._opening_window.start != len(self.events):
+                raise ValueError("incomplete opening policy window")
+            self.first_policy_stats.masked_fill_((self.first_actions < 0)[:, None], 0.)
+            self._opening_window = None
         rows = self.events[self.events[:, :, 0].bool()].cpu().tolist()
         records = []
         setups = []
@@ -188,6 +207,9 @@ class GameProgress:
             first_source_counts=dict(self.first_source_counts))
 
     def state_dict(self):
+        if self._opening_window is not None:
+            self._opening_window.flush()
+            self.first_policy_stats.masked_fill_((self.first_actions < 0)[:, None], 0.)
         return dict(version=6, num_envs=self.num_envs, lineage_id=self.lineage_id,
             track_first_policy=self.track_first_policy,
             first_policy_stats=self.first_policy_stats.cpu().clone(),
@@ -209,6 +231,7 @@ class GameProgress:
             raise ValueError("game progress schema or environment count mismatch")
         for key in ("lineage_id", "initialized", "completed_games", "environment_steps", "total_game_moves"):
             setattr(self, key, state[key])
+        self._opening_window = None
         self.serial.copy_(state["serial"])
         self.initial_seed.copy_(state["initial_seed"])
         self.first_actions = torch.full(

@@ -770,6 +770,18 @@ class GpuRollout:
     # Episode lifecycle
     # ------------------------------------------------------------------
 
+    def _evaluation_games(self, count, seed_base, setups):
+        """Share the exact full-reset construction, including initial Zobrist hashes."""
+        if setups is None:
+            return [
+                GameState.new_game(generate_random_setup(random.Random(seed_base + i)))
+                for i in range(count)
+            ]
+        from junqi_core.setup import validate_setup
+        if len(setups) != count or any(not validate_setup(s).ok for s in setups):
+            raise ValueError("explicit evaluation setups must contain one legal board per environment")
+        return [GameState.new_game(s, show_mode=self.show_mode) for s in setups]
+
     def reset(self, seed_base: int = 0, *, setups=None) -> None:
         """Build N fresh games, upload to device, zero the result buffer.
 
@@ -782,10 +794,7 @@ class GpuRollout:
         * Otherwise — uniform-random for every seat.
         """
         if setups is not None:
-            from junqi_core.setup import validate_setup
-            if len(setups) != self.num_envs or any(not validate_setup(s).ok for s in setups):
-                raise ValueError("explicit evaluation setups must contain one legal board per environment")
-            states = [GameState.new_game(s, show_mode=self.show_mode) for s in setups]
+            states = self._evaluation_games(self.num_envs, seed_base, setups)
         elif self._mixed_setup:
             from junqi_core.rules import Seat
             from junqi_core.setup import generate_random_lineup
@@ -815,10 +824,7 @@ class GpuRollout:
                 setup = generate_canonical_setup(style, same_for_all_seats=True)
                 states.append(GameState.new_game(setup))
         else:
-            states = [
-                GameState.new_game(generate_random_setup(random.Random(seed_base + i)))
-                for i in range(self.num_envs)
-            ]
+            states = self._evaluation_games(self.num_envs, seed_base, None)
         b = BatchedGameState.from_game_states(states)
         self.state.copy_from_host(_pack_from_batched(b))
         _cuda.clear_auxiliary_state(self.state)
@@ -831,6 +837,39 @@ class GpuRollout:
         # Phase 1: init beliefs to proper priors after state upload
         if self._beliefs_enabled:
             _cuda.init_all_beliefs(self.state)
+
+    def reset_evaluation_lanes(self, lanes, seed_base: int, *, setups=None) -> None:
+        """Start exact CPU-seeded or agent-supplied boards in selected lanes.
+
+        Only at a refill boundary, reuse the complete facts-only snapshot to
+        preserve all live games. The training reset kernel draws from a global
+        layout pool and cannot assign an exact evaluation setup by game ID.
+        """
+        if not self.known_only:
+            raise ValueError("evaluation lane refill requires known_only")
+        lanes = np.asarray(lanes)
+        if (lanes.ndim != 1 or lanes.dtype.kind not in "iu" or not len(lanes)
+                or len(np.unique(lanes)) != len(lanes)
+                or np.any(lanes < 0) or np.any(lanes >= self.num_envs)):
+            raise ValueError("expected distinct in-range evaluation lanes")
+        states = self._evaluation_games(len(lanes), seed_base, setups)
+        fresh = BatchedGameState.from_game_states(states)
+        packed = _pack_from_batched(fresh)
+        state = self.state.checkpoint_to_host()
+        for key, array in state["arrays"].items():
+            name = key.removeprefix("d_")
+            target = array.reshape(self.num_envs, -1)
+            if name == "observer_seats":
+                continue  # Observer mapping belongs to the lane.
+            if name in ("move_history", "history_write_idx", "history_count"):
+                target[lanes] = 0
+                continue
+            # Includes combat memory (with its -1 sentinels) and termination.
+            source = packed[name] if name in packed else getattr(fresh, name)
+            target[lanes] = source.reshape(len(lanes), -1)
+        self.state.checkpoint_from_host(state)
+        self._last_result = None
+        self._last_step_ptrs = {}
 
     def reset_from_setup_pool(self, seed: int = 0) -> None:
         """Reset every env using the currently uploaded CUDA setup pool.

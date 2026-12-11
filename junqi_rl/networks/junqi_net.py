@@ -827,6 +827,8 @@ class JunqiNet(nn.Module):
         obs_spatial: Tensor,    # (B, OBS_CHANNELS, 17, 17)
         obs_global: Tensor | None,     # (B, OBS_GLOBAL_DIMS)
         legal_mask: Tensor,     # (B, FLAT_ACTION_DIM)
+        *,
+        defer_first_policy: bool = False,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Inference-only forward using Gumbel-max sampling.
 
@@ -863,7 +865,7 @@ class JunqiNet(nn.Module):
         safe_p = torch.where(legal_mask, log_p.exp(), torch.zeros_like(log_p))
         safe_log_p = torch.where(legal_mask, log_p, torch.zeros_like(log_p))
         self._last_entropy_t = -(safe_p * safe_log_p).sum(dim=-1)
-        if getattr(self, "track_first_policy", False):
+        if getattr(self, "track_first_policy", False) and not defer_first_policy:
             from junqi_rl.training.first_move_metrics import policy_statistics
             self._last_first_policy_stats = policy_statistics(
                 safe_p, legal_mask, self._last_entropy_t,

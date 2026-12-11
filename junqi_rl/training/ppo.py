@@ -1186,14 +1186,14 @@ class PPOTrainer:
             "train/value_batch_size": n_value,
         }
 
-    def _update_step(self, batch: RolloutBatch) -> dict[str, float]:
+    def _update_step(self, batch: RolloutBatch, *, defer_metrics: bool = False) -> dict[str, float]:
         """Apply one PPO gradient update step.
 
         Returns a dict of scalar losses for logging.
         """
         if self.cfg.train_chunk_size:
             from .ataraxos_update import update_move_row
-            return update_move_row(self, batch)
+            return update_move_row(self, batch, defer_metrics=defer_metrics)
         if batch.value_obs_spatial is not None:
             return self._update_step_split_value(batch)
         cfg = self.cfg
@@ -1514,6 +1514,7 @@ class PPOTrainer:
         """
         cfg = self.cfg
         all_metrics: list[dict] = []
+        defer_metrics = bool(cfg.train_chunk_size and _world_size() > 1)
         self._sync_collect_policy()
         self._update_lr()
 
@@ -1547,7 +1548,10 @@ class PPOTrainer:
                 batches = iter(materialized[:n_to_use])
 
             for batch in batches:
-                metrics = self._update_step(batch)
+                if defer_metrics:
+                    metrics = self._update_step(batch, defer_metrics=True)
+                else:
+                    metrics = self._update_step(batch)
                 # Skip indicators are rates over ALL minibatches, including
                 # healthy ones, independent of which kind appears first.
                 metrics.setdefault("train/grad_skip", 0.0)
@@ -1564,8 +1568,13 @@ class PPOTrainer:
         if not all_metrics:
             return {}
         agg: dict[str, float] = {}
+        if defer_metrics:
+            from .ataraxos_update import reduce_move_epoch
+            agg.update(reduce_move_epoch(all_metrics, self.device))
         m0 = all_metrics[0]
         for k, v0 in m0.items():
+            if k in agg:
+                continue
             if isinstance(v0, torch.Tensor):
                 # Stack once, .mean() on GPU, single D2H.
                 stacked = torch.stack([m[k] for m in all_metrics])
@@ -1592,13 +1601,12 @@ class PPOTrainer:
     # -------------------------------------------------------------------------
 
     def state_dict(self) -> dict[str, Any]:
-        return {
+        state = {
             # NOTE: Always saves the **unwrapped** JunqiNet state. DDP and
             # torch.compile both share parameter storage with this module;
             # cross-world-size resume works because the saved keys never
             # include the ``module.`` / ``_orig_mod.`` prefixes.
             "policy": self._policy_unwrapped.state_dict(),
-            "ema": self.ema.state_dict() if self.ema is not None else None,
             "optimizer": self.optimizer.state_dict(),
             "num_train_step": self.num_train_step,
             "num_rollout": self.num_rollout,
@@ -1609,6 +1617,9 @@ class PPOTrainer:
             "grad_scaler": self._scaler.state_dict() if self._scaler is not None else None,
             "checkpoint_meta": current_checkpoint_metadata(self._policy_unwrapped),
         }
+        if self.ema is not None:
+            state["ema"] = self.ema.state_dict()
+        return state
 
     def load_state_dict(self, sd: dict[str, Any]) -> None:
         validate_policy_checkpoint(

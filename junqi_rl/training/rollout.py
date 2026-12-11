@@ -116,6 +116,9 @@ class RolloutBatch:
     # Full legal distribution that actually generated each action. Needed
     # when a pending transition spans more than one learner snapshot.
     behavior_log_probs: Tensor | None = None
+    # Global selected count for this exact timestep, including empty ranks.
+    # Other batch generators can leave it unknown and count at update time.
+    global_batch_size: int | None = None
 
 
 

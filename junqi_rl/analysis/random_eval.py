@@ -50,7 +50,7 @@ def _autocast_context(
     return torch.amp.autocast("cuda", dtype=dtype)
 
 
-def _game_uniform(seeds: torch.Tensor, ply: int, stream: int = 0,
+def _game_uniform(seeds: torch.Tensor, ply: int | torch.Tensor, stream: int = 0,
                   *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     """Counter-based per-game random variates, independent of batch scheduling."""
     x = (seeds.to(torch.int64) + (ply + 1) * 0x9E3779B9 + stream * 0x85EBCA6B) & 0xFFFFFFFF
@@ -136,19 +136,73 @@ def _setup_hashes(rollout, batch_size):
     return [hashlib.sha256(row.tobytes()).hexdigest() for row in types]
 
 
+def _active_policy_actions(
+    first_policy, second_policy, *, first_team, active, acting, spatial, global_,
+    legal, seeds, plies, greedy,
+):
+    """Evaluate exactly one policy per live lane, using each game's own clock."""
+    device = acting.device
+    actions = torch.zeros_like(acting, dtype=torch.int32)
+    teams = acting.cpu().numpy() & 1
+    for team, policy, stream in ((first_team, first_policy, 1), (1 - first_team, second_policy, 2)):
+        lanes = np.flatnonzero(active & (teams == team))
+        if not len(lanes):
+            continue
+        index = torch.as_tensor(lanes, device=device)
+        masks = legal.index_select(0, index)
+        game_seeds = seeds.index_select(0, index)
+        game_plies = plies.index_select(0, index)
+        if policy is None:
+            chosen = _sample_uniform(masks, game_seeds, game_plies)
+        else:
+            chosen = _policy_actions(
+                policy, spatial.index_select(0, index), global_.index_select(0, index),
+                masks, game_seeds, game_plies, greedy, stream=stream,
+            )
+        actions.index_copy_(0, index, chosen)
+    return actions
+
+
+def _evaluation_rollout(factory, batch_size, device, max_moves, inputs):
+    device_id = device.index or 0
+    kwargs = dict(num_envs=batch_size, show_mode=ShowMode.DARK, device_id=device_id,
+                  max_num_moves=max_moves, **inputs.observation_kwargs())
+    if factory is not None:
+        return factory(**kwargs)
+    from junqi_rl.gpu_rollout import GpuRollout
+    key = (batch_size, device_id, max_moves, inputs.include_global, inputs.identity_encoding)
+    if key not in _GPU_ROLLOUT_CACHE:
+        _GPU_ROLLOUT_CACHE[key] = GpuRollout(**kwargs)
+    return _GPU_ROLLOUT_CACHE[key]
+
+
+def _draw_reasons(rollout, max_moves, lanes):
+    if not len(lanes):
+        return {}
+    if hasattr(rollout, "move_counter_torch"):
+        moves = rollout.move_counter_torch().cpu().numpy()
+        since = rollout.moves_since_last_combat_torch().cpu().numpy()
+    else:
+        host = rollout.state.copy_to_host()
+        moves = np.asarray(host["move_counter"]).reshape(-1)
+        since = np.asarray(host["moves_since_last_combat"]).reshape(-1)
+    return {i: ("total_move_limit" if moves[i] >= max_moves else
+                "no_combat_limit" if since[i] >= 200 else "draw") for i in lanes}
+
+
 @torch.no_grad()
 def _evaluate_gpu_games(
     first_policy, second_policy, *, num_envs, num_games, device, seed,
     max_moves, autocast_dtype, first_team, greedy, prefix, game_records, setup_seed,
     belief_net=None, belief_refresh_steps=128, belief_options=None, setup_factory=None,
+    rolling=False, rollout_factory=None,
 ):
-    """Run fixed seeded games in bounded waves; never replace an unfinished game.
+    """Evaluate exact game IDs, optionally refilling completed facts-only lanes.
 
-    Every game uses the uniform CPU-seeded setup from reset(seed + game_id).
-    The process-global training setup pool is not an evaluation input. Waiting
-    for each wave trades some throughput for exact game budgets and pairing.
+    Fixed waves keep legacy full-batch inference and trace hooks. With rolling
+    enabled the setup, policy RNG and step limit follow the game, never the lane.
+    The injectable board backend is also used for local CPU parity benchmarks.
     """
-    from junqi_rl.gpu_rollout import GpuRollout
     if first_team not in (0, 1):
         raise ValueError("team must be 0 or 1")
     if num_games <= 0 or num_envs <= 0 or max_moves <= 0:
@@ -160,103 +214,119 @@ def _evaluate_gpu_games(
     if second_policy is not None:
         second_policy.eval()
     inputs = policy_input_contract(first_policy, *(() if second_policy is None else (second_policy,)))
-    identity_encoding = inputs.identity_encoding
-    if identity_encoding == "known_only" and belief_net is not None:
+    if inputs.identity_encoding == "known_only" and belief_net is not None:
         raise ValueError("known_only does not publish legacy belief probabilities")
-    include_global = inputs.include_global
+    if rolling and inputs.identity_encoding != "known_only":
+        raise ValueError("rolling evaluation requires known_only policies")
     wins = losses = draws = completed_moves = total_work = 0
-    for first_id in range(0, num_games, num_envs):
-        batch_size = min(num_envs, num_games - first_id)
-        device_id = dev.index or 0
-        cache_key = (batch_size, device_id, max_moves, include_global, identity_encoding)
-        if cache_key not in _GPU_ROLLOUT_CACHE:
-            _GPU_ROLLOUT_CACHE[cache_key] = GpuRollout(
-                num_envs=batch_size, show_mode=ShowMode.DARK,
-                device_id=device_id, max_num_moves=max_moves,
-                include_global=include_global, identity_encoding=identity_encoding,
-            )
-        rollout = _GPU_ROLLOUT_CACHE[cache_key]
-        setup_base = seed if setup_seed is None else setup_seed
+    setup_base = seed if setup_seed is None else setup_seed
+    next_id = 0
+    while next_id < num_games:
+        batch_size = min(num_envs, num_games - next_id)
+        rollout = _evaluation_rollout(rollout_factory, batch_size, dev, max_moves, inputs)
+        backend = "gpu" if rollout_factory is None else getattr(rollout, "backend", dev.type)
+        ids = np.arange(next_id, next_id + batch_size)
         if setup_factory is None:
-            rollout.reset(seed_base=setup_base + first_id)
+            rollout.reset(seed_base=setup_base + next_id)
         else:
-            rollout.reset(seed_base=setup_base + first_id,
-                setups=[setup_factory(first_id + i, first_team) for i in range(batch_size)])
-        hashes = _setup_hashes(rollout, batch_size)
-        seeds = torch.arange(seed + first_id, seed + first_id + batch_size, device=dev)
+            rollout.reset(seed_base=setup_base + next_id,
+                          setups=[setup_factory(int(i), first_team) for i in ids])
+        hashes = _setup_hashes(rollout, batch_size) if game_records is not None else None
+        seeds = torch.arange(seed + next_id, seed + next_id + batch_size, device=dev)
+        next_id += batch_size
         active = np.ones(batch_size, dtype=bool)
-        game_moves = np.zeros(batch_size, dtype=np.int32)
-        outcomes = ["ongoing"] * batch_size
-        winner = np.full(batch_size, -1, dtype=np.int8)
-        is_draw = np.zeros(batch_size, dtype=bool)
-        for ply in range(max_moves):
+        game_moves = np.zeros(batch_size, dtype=np.int64)
+        wave_records = {}
+        ply = 0
+        while active.any():
             if belief_net is not None and ply % belief_refresh_steps == 0:
                 _refresh_evaluation_belief(rollout, first_policy, belief_net,
                     team=first_team, options=belief_options)
             active_t = torch.as_tensor(active, device=dev)
             acting = torch.where(active_t, rollout.turn_torch(), 0).to(torch.int8)
             spatial, global_ = rollout.build_acting_seat_observation_torch(acting)
-            legal = rollout.legal_mask_canonical_torch_device(acting).clone()
-            # Finished lanes remain terminal until the whole wave is done.
-            # Their dummy action is never executed, but makes policy input valid.
-            legal[~active_t, 0] = True
+            legal = rollout.legal_mask_canonical_torch_device(acting)
             with _autocast_context(dev, autocast_dtype):
-                first = _policy_actions(first_policy, spatial, global_, legal,
-                                        seeds, ply, greedy, stream=1)
-                if second_policy is None:
-                    second = _sample_uniform(legal, seeds, ply)
+                if rolling:
+                    actions = _active_policy_actions(
+                        first_policy, second_policy, first_team=first_team, active=active,
+                        acting=acting, spatial=spatial, global_=global_, legal=legal,
+                        seeds=seeds, plies=torch.as_tensor(game_moves, device=dev), greedy=greedy,
+                    )
                 else:
-                    second = _policy_actions(second_policy, spatial, global_, legal,
-                                             seeds, ply, greedy, stream=2)
-            actions = torch.where((acting.long() & 1) == first_team, first, second)
+                    # Preserve the original input shape for fixed-wave trace capture.
+                    legal = legal.clone()
+                    legal[~active_t, 0] = True
+                    first = _policy_actions(first_policy, spatial, global_, legal,
+                                            seeds, ply, greedy, stream=1)
+                    if second_policy is None:
+                        second = _sample_uniform(legal, seeds, ply)
+                    else:
+                        second = _policy_actions(second_policy, spatial, global_, legal,
+                                                 seeds, ply, greedy, stream=2)
+                    actions = torch.where((acting.long() & 1) == first_team, first, second)
             result = rollout.step_device_torch(actions, acting)
             rollout.update_beliefs_device(result, acting)
             game_moves += active
+            ply += 1
             total_work += int(active.sum())
             term = result["terminated"].cpu().numpy().astype(bool)
-            newly_done = term & active
-            if newly_done.any():
-                winner = result["winner_team"].cpu().numpy()
-                is_draw = result["draw"].cpu().numpy().astype(bool)
-                for i in np.flatnonzero(newly_done):
-                    if is_draw[i]:
-                        draws += 1
-                        outcomes[i] = "draw"
-                    elif winner[i] == first_team:
-                        wins += 1
-                        outcomes[i] = "win"
-                    else:
-                        losses += 1
-                        outcomes[i] = "loss"
+            finished = np.flatnonzero(active & (term | (game_moves >= max_moves)))
+            if not len(finished):
+                continue
+            winner = result["winner_team"].cpu().numpy()
+            is_draw = result["draw"].cpu().numpy().astype(bool)
+            draw_reasons = (_draw_reasons(rollout, max_moves, finished[is_draw[finished]])
+                            if game_records is not None else {})
+            for i in finished:
+                if not term[i]:
+                    outcome = "ongoing"
+                elif is_draw[i]:
+                    draws += 1
+                    outcome = "draw"
+                elif winner[i] == first_team:
+                    wins += 1
+                    outcome = "win"
+                else:
+                    losses += 1
+                    outcome = "loss"
+                if term[i]:
                     completed_moves += int(game_moves[i])
-                active[newly_done] = False
-            if not active.any():
-                break
-        host = rollout.state.copy_to_host()
-        since = np.asarray(host["moves_since_last_combat"]).reshape(batch_size)
-        moves = np.asarray(host["move_counter"]).reshape(batch_size)
+                if game_records is not None:
+                    game_id = int(ids[i])
+                    reason = "evaluation_step_cap" if not term[i] else draw_reasons.get(i, "team_victory")
+                    wave_records[game_id] = {
+                        "game_id": game_id, "setup_seed": setup_base + game_id,
+                        "random_seed": seed + game_id, "setup_sha256": hashes[i],
+                        "setup_source": "explicit_agent_setups" if setup_factory else "uniform_seeded_game",
+                        "scenario_pair_id": game_id, "first_team": first_team,
+                        "opponent": "random" if second_policy is None else "policy",
+                        "outcome": outcome, "moves": int(game_moves[i]),
+                        "termination_reason": reason, "backend": backend,
+                        "policy_action_sampling": "argmax.v1" if greedy else WEIGHTED_SAMPLING_VERSION,
+                        "opponent_action_sampling": (UNIFORM_SAMPLING_VERSION if second_policy is None
+                                                      else "argmax.v1" if greedy else WEIGHTED_SAMPLING_VERSION),
+                        "first_policy_neural_belief": belief_net is not None,
+                        "belief_refresh_steps": belief_refresh_steps if belief_net is not None else None,
+                    }
+            active[finished] = False
+            if rolling and next_id < num_games:
+                lanes = finished[:num_games - next_id]
+                new_ids = np.arange(next_id, next_id + len(lanes))
+                setups = (None if setup_factory is None else
+                          [setup_factory(int(i), first_team) for i in new_ids])
+                rollout.reset_evaluation_lanes(lanes, seed_base=setup_base + next_id, setups=setups)
+                if hashes is not None:
+                    new_hashes = _setup_hashes(rollout, batch_size)
+                    for i in lanes:
+                        hashes[i] = new_hashes[i]
+                ids[lanes] = new_ids
+                seeds = torch.as_tensor(seed + ids, device=dev)
+                game_moves[lanes] = 0
+                active[lanes] = True
+                next_id += len(lanes)
         if game_records is not None:
-            for i in range(batch_size):
-                reason = "team_victory"
-                if active[i]:
-                    reason = "evaluation_step_cap"
-                elif outcomes[i] == "draw":
-                    reason = ("total_move_limit" if moves[i] >= max_moves else
-                              "no_combat_limit" if since[i] >= 200 else "draw")
-                game_records.append({
-                    "game_id": first_id + i, "setup_seed": setup_base + first_id + i,
-                    "random_seed": seed + first_id + i, "setup_sha256": hashes[i],
-                    "setup_source": "explicit_agent_setups" if setup_factory else "uniform_seeded_game",
-                    "scenario_pair_id": first_id + i, "first_team": first_team,
-                    "opponent": "random" if second_policy is None else "policy",
-                    "outcome": outcomes[i], "moves": int(game_moves[i]),
-                    "termination_reason": reason, "backend": "gpu",
-                    "policy_action_sampling": "argmax.v1" if greedy else WEIGHTED_SAMPLING_VERSION,
-                    "opponent_action_sampling": (UNIFORM_SAMPLING_VERSION if second_policy is None
-                                                  else "argmax.v1" if greedy else WEIGHTED_SAMPLING_VERSION),
-                    "first_policy_neural_belief": belief_net is not None,
-                    "belief_refresh_steps": belief_refresh_steps if belief_net is not None else None,
-                })
+            game_records.extend(wave_records[i] for i in sorted(wave_records))
     completed = wins + losses + draws
     metrics = EvaluationCounts(wins, losses, draws, num_games - completed).as_metrics(prefix=prefix)
     metrics.update({
@@ -508,7 +578,7 @@ def evaluate_head_to_head_gpu(
     first_team: int = 0, greedy: bool = True, game_records: list[dict] | None = None,
     setup_seed: int | None = None,
     belief_net=None, belief_refresh_steps: int = 128, belief_options: dict | None = None,
-    setup_factory=None,
+    setup_factory=None, rolling: bool = False, rollout_factory=None,
 ) -> dict[str, float]:
     """Evaluate fixed seeded games, from first_policy's point of view."""
     return _evaluate_gpu_games(
@@ -516,7 +586,7 @@ def evaluate_head_to_head_gpu(
         device=device, seed=seed, max_moves=max_moves, autocast_dtype=autocast_dtype,
         first_team=first_team, greedy=greedy, prefix="h2h", game_records=game_records, setup_seed=setup_seed,
         belief_net=belief_net, belief_refresh_steps=belief_refresh_steps, belief_options=belief_options,
-        setup_factory=setup_factory,
+        setup_factory=setup_factory, rolling=rolling, rollout_factory=rollout_factory,
     )
 
 
@@ -534,7 +604,7 @@ def evaluate_paired_head_to_head(
     game_records: list[dict] | None = None,
     setup_seed: int | None = None,
     belief_net=None, belief_refresh_steps: int = 128, belief_options: dict | None = None,
-    setup_factory=None,
+    setup_factory=None, rolling: bool = False, rollout_factory=None,
 ) -> dict[str, float]:
     """Both team assignments on paired seeds; metrics from first_policy."""
 
@@ -555,7 +625,7 @@ def evaluate_paired_head_to_head(
             first_team=0,
             greedy=greedy, game_records=game_records, setup_seed=setup_seed,
             belief_net=belief_net, belief_refresh_steps=belief_refresh_steps, belief_options=belief_options,
-            setup_factory=setup_factory,
+            setup_factory=setup_factory, rolling=rolling, rollout_factory=rollout_factory,
         )
     ]
     if team_one_games > 0:
@@ -572,7 +642,7 @@ def evaluate_paired_head_to_head(
                 first_team=1,
                 greedy=greedy, game_records=game_records, setup_seed=setup_seed,
                 belief_net=belief_net, belief_refresh_steps=belief_refresh_steps, belief_options=belief_options,
-                setup_factory=setup_factory,
+                setup_factory=setup_factory, rolling=rolling, rollout_factory=rollout_factory,
             )
         )
     metrics = merge_evaluations(*shards, prefix="h2h")

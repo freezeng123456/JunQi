@@ -8,6 +8,29 @@ import torch
 from torch.nn import functional as F
 
 
+_MOVE_SUM_KEYS = (
+    "train/policy_loss", "train/value_loss", "train/entropy_loss", "train/entropy",
+    "train/kl_loss", "train/total_loss", "train/approx_kl",
+)
+_MOVE_PEAK = "train/kl_log_ratio_abs_max"
+
+
+def reduce_move_epoch(rows, device):
+    """Reduce logging-only tensors after all Adam steps, retaining row order.
+
+    A locally empty row contributes zeros. Take the max across ranks for
+    each row before averaging across steps, as in a standalone row update.
+    """
+    zero = torch.zeros((), device=device)
+    columns = {
+        key: torch.stack([row.get(key, zero) for row in rows])
+        for key in (*_MOVE_SUM_KEYS, _MOVE_PEAK)
+    }
+    distributed.reduce_metrics(columns, _MOVE_SUM_KEYS, device, max_keys=(_MOVE_PEAK,))
+    means = torch.stack([values.mean() for values in columns.values()])
+    return dict(zip(columns, means.tolist()))
+
+
 def _finish(model, optimizer, limit):
     distributed.sum_gradients(model)
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), limit)
@@ -18,14 +41,16 @@ def _finish(model, optimizer, limit):
     return norm.detach()
 
 
-def update_move_row(trainer, batch):
+def update_move_row(trainer, batch, *, defer_metrics=False):
     cfg = trainer.cfg
     if trainer._scaler is not None or batch.value_obs_spatial is not None:
         raise ValueError("Reference chunks support FP32/BF16 filtered self-play batches")
     if batch.value_only_mask is not None and batch.value_only_mask.any():
         raise ValueError("Reference chunks do not support random-opponent value rows")
     n = len(batch.actions)
-    global_n = distributed.global_count(n, trainer.device)
+    global_n = getattr(batch, "global_batch_size", None)
+    if global_n is None:
+        global_n = distributed.global_count(n, trainer.device)
     if global_n == 0:
         raise ValueError("Cannot update a globally empty row")
     trainer._policy_for_train.eval()
@@ -66,12 +91,10 @@ def update_move_row(trainer, batch):
             key = 'train/'+k
             metrics[key] = metrics.get(key, 0.) + v.detach()*weight
         peak = ratio.abs().max()
-        metrics['train/kl_log_ratio_abs_max'] = torch.maximum(
-            metrics.get('train/kl_log_ratio_abs_max', peak), peak)
+        metrics[_MOVE_PEAK] = torch.maximum(metrics.get(_MOVE_PEAK, peak), peak)
     distributed.fail_together(nonfinite, trainer.device, "Nonfinite reference move loss")
-    distributed.reduce_metrics(metrics, ['train/'+k for k in (
-        'policy_loss','value_loss','entropy_loss','entropy','kl_loss','total_loss','approx_kl')],
-        trainer.device, max_keys=('train/kl_log_ratio_abs_max',))
+    if not defer_metrics:
+        distributed.reduce_metrics(metrics, _MOVE_SUM_KEYS, trainer.device, max_keys=(_MOVE_PEAK,))
     metrics['train/g_norm'] = _finish(trainer.policy, trainer.optimizer, cfg.max_grad_norm)
     trainer.num_train_step += 1
     metrics.update({'train/lr':trainer.optimizer.param_groups[0]['lr'],

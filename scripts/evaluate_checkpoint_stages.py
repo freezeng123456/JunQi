@@ -180,6 +180,8 @@ def main(argv=None):
     parser.add_argument("--output", required=True)
     parser.add_argument("--games", type=int, default=400)
     parser.add_argument("--num-envs", type=int, default=64)
+    parser.add_argument("--rolling", action="store_true",
+                        help="Refill finished games and batch only the acting policy on live boards.")
     parser.add_argument("--setup-seed", type=int, default=202611040)
     parser.add_argument("--game-seed", type=int, default=202611041)
     parser.add_argument("--bootstrap-seed", type=int, default=202611042)
@@ -233,6 +235,7 @@ def main(argv=None):
     protocol = dict(schema="junqi.checkpoint-stage-matches.v1", manifest_sha256=sha256(manifest_path),
                     evaluator_source=source_provenance(), checkpoints=resolved, matchups=pairs,
                     games_per_matchup=args.games, num_envs=args.num_envs, max_moves=4000,
+                    scheduling="rolling" if args.rolling else "fixed_waves",
                     setup_seed=args.setup_seed, game_seed=args.game_seed,
                     bootstrap_seed=args.bootstrap_seed, bootstrap_samples=args.bootstrap_samples,
                     setup_source="uniform_seeded_game", team_assignments=[0, 1],
@@ -255,7 +258,7 @@ def main(argv=None):
             metrics = evaluate_paired_head_to_head(
                 policies[first], policies[second], num_games=args.games, num_envs=args.num_envs,
                 device="cuda", seed=args.game_seed, setup_seed=args.setup_seed, max_moves=4000,
-                autocast_dtype=torch.float32, greedy=False, game_records=records)
+                autocast_dtype=torch.float32, greedy=False, game_records=records, rolling=args.rolling)
         # Preserve failed/incomplete evidence before validating it.
         for record in records:
             record.update(first_checkpoint=first, second_checkpoint=second,

@@ -733,7 +733,6 @@ def train(cfg: TrainConfig) -> None:
 
     # ---- Training loop ----
     mc = MultiCounter(step=start_rollout)
-    t_rollout_start = time.time()
 
     if is_rank0:
         print(f"[train] Starting training loop: rollouts {start_rollout} → {cfg.total_rollouts}")
@@ -834,6 +833,11 @@ def train(cfg: TrainConfig) -> None:
             opening_monitor.check(trainer.policy, completed_games=completed_games,
                 rollout=start_rollout)
 
+    # Count only work performed in this process, including a partial first
+    # logging interval after a restart. No extra distributed collectives.
+    last_log_time = time.monotonic()
+    last_log_rollout = start_rollout
+    last_log_games = completed_games
     for rollout_idx in range(start_rollout, cfg.total_rollouts):
         if game_target_reached:
             break
@@ -1106,7 +1110,7 @@ def train(cfg: TrainConfig) -> None:
             if is_rank0 and (final_rollout % cfg.log_every == 0 or game_target_reached):
                 print(f"[games] completed={completed_games}/{cfg.target_completed_games} "
                       f"mean_moves={progress_row['mean_completed_game_moves']:.1f} "
-                      f"reasons={dict(game_progress.reasons)}")
+                      f"reasons={progress_row['termination_reasons']}")
 
         # ---- ArrangementNet PPO update ----
         # Under DDP: must call into arr_trainer.train_epoch on EVERY rank so
@@ -1229,6 +1233,15 @@ def train(cfg: TrainConfig) -> None:
         # ---- Periodic logging ----
         if (rollout_idx + 1) % cfg.log_every == 0:
             summary = mc.summary()
+            log_time = time.monotonic()
+            interval = max(1e-6, log_time - last_log_time)
+            rank_steps = cfg.env.num_envs * cfg.env.steps_per_env * (final_rollout - last_log_rollout)
+            fps = rank_steps / interval
+            summary["throughput/global_plies_s"] = fps * world_size
+            if game_progress is not None:
+                summary["throughput/global_games_h"] = (completed_games - last_log_games) * 3600 / interval
+            if device.type == "cuda":
+                summary["memory/rank_peak_allocated_mib"] = torch.cuda.max_memory_allocated(device) / 2**20
             summary["time/elapsed_s"] = logger.elapsed()
             logger.log(summary, step=rollout_idx)
 
@@ -1258,10 +1271,12 @@ def train(cfg: TrainConfig) -> None:
                 value_samples = summary.get("rollout/n_value_samples", 0.0)
                 kept_mean = summary.get("rollout/kept_mean", float("nan"))
                 kept_min = summary.get("rollout/kept_min", float("nan"))
-                # In DDP mode this prints PER-RANK fps; cluster-wide
-                # throughput is approximately (fps × world_size).
-                fps = (cfg.env.num_envs * cfg.env.steps_per_env * cfg.log_every
-                       / max(1e-6, time.time() - t_rollout_start))
+                # Preserve the historical per-rank fps field for existing parsers.
+                throughput = (f" global_plies_s={summary['throughput/global_plies_s']:.1f}"
+                              f" collect_s={summary['time/collect_s']:.3f}"
+                              f" train_s={summary['time/train_s']:.3f}")
+                if game_progress is not None:
+                    throughput += f" games_h={summary['throughput/global_games_h']:.1f}"
                 arr_batches = summary.get("arr_train/n_batches", 0.0)
                 arr_suffix = ""
                 if arr_batches > 0:
@@ -1292,9 +1307,11 @@ def train(cfg: TrainConfig) -> None:
                     f"kept_min={kept_min:.0f}  "
                     f"value_n={value_samples:.0f}  "
                     f"nan_skip={nan_skips:.0f}  grad_skip={grad_skips:.0f}"
-                    f"{arr_suffix}"
+                    f"{arr_suffix}{throughput}"
                 )
-            t_rollout_start = time.time()
+            last_log_time = log_time
+            last_log_rollout = final_rollout
+            last_log_games = completed_games
             mc.reset()
 
         # Probe full opening probabilities at game boundaries, never per move.

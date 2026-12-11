@@ -5,6 +5,7 @@ from dataclasses import fields, replace
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -16,6 +17,7 @@ from junqi_rl.training import distributed_reference as sync
 from junqi_rl.training.config import TrainConfig, load_yaml_config, _dict_to_dataclass, validate_config
 from junqi_rl.training.ppo import PPOConfig, PPOTrainer
 from junqi_rl.training.rollout import RolloutBatch
+from junqi_rl.training.rollout_gpu import RolloutBufferGPU
 from junqi_rl.networks.junqi_net import JunqiNet, JunqiNetConfig
 from junqi_rl.training.arr_ppo import ArrangementPPOConfig, ArrangementPPOTrainer
 from junqi_rl.networks.arrangement_net import ArrangementNet, ArrangementNetConfig
@@ -26,6 +28,66 @@ from junqi_rl.arrangement.sampling import generate_arrangements
 def _select(batch, indices):
     return type(batch)(**{f.name: (getattr(batch,f.name)[indices] if isinstance(getattr(batch,f.name),torch.Tensor)
                                 else getattr(batch,f.name)) for f in fields(batch)})
+
+
+def _check_epoch_reductions(rank, model, cfg, batch):
+    """Compare batched logging with independent per-row AdamW updates."""
+    cfg = replace(cfg, num_epochs_per_rollout=1)
+    oracle = PPOTrainer(copy.deepcopy(model), cfg)
+    learner = PPOTrainer(copy.deepcopy(model), cfg)
+    rollout = RolloutBufferGPU(
+        device="cpu", num_envs=3, steps_per_env=4, random_opponent=False,
+        obs_global_dims=0, outcome_td=True, return_perspective="same_seat",
+        minibatch_group="timestep", timestep_order="shuffle", csr_legal_mask=False,
+        adv_filter_scope="rollout", advantage_history_steps=8, advantage_normalization="raw",
+    )
+    rollout.ready_mask[:4] = False
+    rollout._history_threshold = 0.1
+    # Vary the rank with no local samples, and skip one globally empty row.
+    kept = [0, 3, 0, 1] if rank == 0 else [2, 1, 0, 0]
+    for t, count in enumerate(kept, start=4):
+        rollout.obs_spatial[t] = batch.obs_spatial[:3]
+        rollout.legal_mask[t] = batch.legal_mask[:3]
+        rollout.actions[t] = batch.actions[:3]
+        rollout.log_probs[t] = batch.old_log_probs[:3] - 0.01 * (rank + t)
+        rollout.returns_[t] = batch.returns[:3]
+        rollout.advantages_[t, :count] = batch.advantages[:count]
+    batches = list(rollout.minibatches(3, shuffle=False))
+    assert [row.global_batch_size for row in batches] == [2, 4, 1]
+    oracle._sync_collect_policy()
+    oracle._update_lr()
+    reference = [
+        oracle._update_step(replace(row, global_batch_size=None))
+        for row in rollout.minibatches(3, rng=np.random.default_rng(99))
+    ]
+    oracle.ema.update(oracle.policy)
+    with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduction:
+        actual = learner.train_epoch(rollout, rng=np.random.default_rng(99))
+    # Count all rows once, then failure and gradient per step, then SUM and MAX.
+    assert reduction.call_count == 1 + 2 * len(reference) + 2
+    assert learner.num_train_step == len(reference) == 3
+    for key, value in reference[0].items():
+        if torch.is_tensor(value):
+            assert actual[key] == torch.stack([row[key] for row in reference]).float().mean().item()
+    for trained, expected in ((learner.policy, oracle.policy), (learner.ema, oracle.ema),
+                              (learner.optimizer, oracle.optimizer)):
+        torch.testing.assert_close(trained.state_dict(), expected.state_dict(), rtol=0, atol=0)
+
+
+def _check_unused_parameters(rank):
+    model = torch.nn.Linear(2, 1)
+    model.weight.grad = torch.ones_like(model.weight)
+    model.bias.grad = torch.ones_like(model.bias)
+    sync.sum_gradients(model)
+    buffer = sync._gradient_buffers[model]
+    # Bias is now globally absent. Reusing stale storage must not update it.
+    model.zero_grad(set_to_none=True)
+    if rank == 1:
+        model.weight.grad = torch.full_like(model.weight, 3.)
+    sync.sum_gradients(model)
+    assert sync._gradient_buffers[model] is buffer
+    assert model.bias.grad is None
+    assert torch.equal(model.weight.grad, torch.full_like(model.weight, 3.))
 
 
 def _worker(rank, rendezvous, directory):
@@ -60,6 +122,8 @@ def _worker(rank, rendezvous, directory):
     astats=defaultdict(list);arr_oracle._step(sbatch,astats)
     dist.init_process_group('gloo',init_method='file://'+rendezvous,rank=rank,world_size=2,timeout=timedelta(seconds=90))
     try:
+        _check_epoch_reductions(rank, model, cfg, batch)
+        _check_unused_parameters(rank)
         # Deliberately different initial weights test initial synchronization, including EMA.
         torch.manual_seed(77+rank)
         learner=PPOTrainer(copy.deepcopy(model) if rank==0 else JunqiNet(netcfg),cfg)
