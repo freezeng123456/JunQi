@@ -32,6 +32,13 @@ agent lineups. The sampling counter follows the game's ply and model stream.
 A fixed wave still runs by default to support historical trace writers that
 depend on whole-batch resets. Rolling mode has no effect on training.
 
+For exact replay comparisons pass `--fixed-inference-width` in both runs.
+Different matrix shapes can round a logit differently and cross the sampling
+threshold even with identical seeds. A fixed width repeats a valid input row
+and discards its predictions before sampling. The cost of this padding is
+included in the timing. Compact mode can evaluate fewer physical rows, but
+does not guarantee identical floating-point trajectories across batch shapes.
+
 ## Reproduce local timings
 
 Set `PYTHONPATH` to the checkout. These commands take existing model files and
@@ -68,9 +75,10 @@ sampling seeds and an agent-setup matchup. The setups JSON maps each model
 name to its per-game four learned lineups. A runs the original two-policy
 fixed waves and B runs the active-side scheduler. The script checks every
 seat and action via a trace digest in addition to the full records. On a Mac
-only policy inference uses Metal, keeping the integer CDF and CPU rules
-identical in both modes. This comparison isolates the repository's scheduling
-change, not the speed of an external Mac evaluator.
+only policy inference uses Metal. The local MPS benchmark fixes the inference
+width for both modes and reports physical rows including padding separately
+from requested rows. The comparison measures the repository scheduler using
+the same integer CDF and CPU rules in both modes.
 
 ## Cluster verification
 

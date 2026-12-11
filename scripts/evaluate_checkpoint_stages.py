@@ -182,6 +182,8 @@ def main(argv=None):
     parser.add_argument("--num-envs", type=int, default=64)
     parser.add_argument("--rolling", action="store_true",
                         help="Refill finished games and batch only the acting policy on live boards.")
+    parser.add_argument("--fixed-inference-width", action="store_true",
+                        help="Pad policy batches to a common shape for numerical replay comparisons.")
     parser.add_argument("--setup-seed", type=int, default=202611040)
     parser.add_argument("--game-seed", type=int, default=202611041)
     parser.add_argument("--bootstrap-seed", type=int, default=202611042)
@@ -230,12 +232,16 @@ def main(argv=None):
         resolved[name]["finite_policy_tensors"] = len(weights)
         del weights, state
         policies[name] = load_evaluation_policy(spec["path"], device="cuda")
+        if args.fixed_inference_width:
+            from junqi_rl.analysis.random_eval import EvaluationPolicy
+            policies[name] = EvaluationPolicy(policies[name], batch_width=min(args.num_envs, args.games // 2))
         if sha256(spec["path"]) != spec["sha256"]:
             raise ValueError(f"Checkpoint changed during loading: {name}")
     protocol = dict(schema="junqi.checkpoint-stage-matches.v1", manifest_sha256=sha256(manifest_path),
                     evaluator_source=source_provenance(), checkpoints=resolved, matchups=pairs,
                     games_per_matchup=args.games, num_envs=args.num_envs, max_moves=4000,
                     scheduling="rolling" if args.rolling else "fixed_waves",
+                    fixed_inference_width=args.fixed_inference_width,
                     setup_seed=args.setup_seed, game_seed=args.game_seed,
                     bootstrap_seed=args.bootstrap_seed, bootstrap_samples=args.bootstrap_samples,
                     setup_source="uniform_seeded_game", team_assignments=[0, 1],

@@ -124,24 +124,3 @@ class LocalRollout:
     def update_beliefs_device(self, result, acting):
         # known_only reads the public history directly from GameState.
         pass
-
-
-class LocalEvaluationPolicy:
-    """Run a frozen policy on the requested accelerator, sampling on the host."""
-
-    def __init__(self, policy):
-        self.policy = policy.eval()
-        self.device = next(policy.parameters()).device
-        self.uses_global_summary = policy.uses_global_summary
-        self.identity_encoding = policy.identity_encoding
-        self.rows = 0
-
-    def eval(self):
-        self.policy.eval()
-        return self
-
-    def __call__(self, spatial, global_, legal, *, actions):
-        self.rows += len(spatial)
-        out = self.policy(spatial.to(self.device), global_.to(self.device),
-                          legal.to(self.device), actions=actions.to(self.device))
-        return {"log_probs": out["log_probs"].cpu()}

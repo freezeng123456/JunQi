@@ -190,3 +190,35 @@ def test_local_rules_backend_refills_at_configured_limit():
         return result, records
 
     assert run(True) == run(False)
+
+
+def test_fixed_inference_width_preserves_close_cdf_decisions():
+    """A narrow batch can move the CDF across the exact same game counter."""
+    from junqi_rl.analysis.random_eval import EvaluationPolicy, _game_uniform, _policy_actions
+
+    seeds = torch.tensor([2026120312])
+    threshold = _game_uniform(seeds, 444, 2, dtype=torch.float64).item()
+
+    class ShapeSensitivePolicy(torch.nn.Module):
+        uses_global_summary = False
+        identity_encoding = "known_only"
+
+        def __init__(self):
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(()))
+
+        def forward(self, spatial, global_, legal, *, actions):
+            p = threshold + (5e-7 if len(spatial) == 1 else -5e-7)
+            return {"log_probs": torch.tensor([p, 1-p]).log().expand_as(legal)}
+
+    def action(width, count):
+        model = EvaluationPolicy(ShapeSensitivePolicy(), batch_width=width)
+        result = _policy_actions(model, torch.zeros(count, 1), torch.empty(count, 0),
+                                 torch.ones(count, 2, dtype=torch.bool), seeds.expand(count),
+                                 444, False, stream=2)
+        assert model.rows == len(result) == count
+        assert model.physical_rows == (width or count)
+        return int(result[0])
+
+    assert action(None, 1) != action(None, 3)
+    assert action(3, 1) == action(3, 3)

@@ -14,8 +14,8 @@ from pathlib import Path
 import torch
 
 from junqi_core.rules import PieceType
-from junqi_rl.analysis.local_rollout import LocalEvaluationPolicy, LocalRollout
-from junqi_rl.analysis.random_eval import evaluate_paired_head_to_head
+from junqi_rl.analysis.local_rollout import LocalRollout
+from junqi_rl.analysis.random_eval import EvaluationPolicy, evaluate_paired_head_to_head
 from junqi_rl.training.checkpoint import load_evaluation_policy
 
 
@@ -38,7 +38,8 @@ def benchmark(args):
             raise ValueError(f"Checkpoint mismatch for {name}")
         weights = specs["variants"][name]["weights"]
         net = load_evaluation_policy(model["path"], device=args.device, weights=weights)
-        policies.append(LocalEvaluationPolicy(net))
+        width = min(args.envs, args.pairs) if torch.device(args.device).type == "mps" else None
+        policies.append(EvaluationPolicy(net, batch_width=width))
 
     def setup(game_id, team):
         return tuple(tuple(PieceType(x) for x in layouts[names[int(seat % 2 != team)]][game_id][seat])
@@ -77,6 +78,7 @@ def benchmark(args):
         traces.clear()
         for policy in policies:
             policy.rows = 0
+            policy.physical_rows = 0
         start = time.perf_counter()
         metrics = evaluate_paired_head_to_head(
             *policies, num_games=2*n, num_envs=args.envs, seed=specs["game_seed"],
@@ -93,7 +95,8 @@ def benchmark(args):
         ordered = sorted(records, key=lambda r: (r["game_id"], r["first_team"]))
         trace_hash = hashlib.sha256(json.dumps(traces, sort_keys=True).encode()).hexdigest()
         return dict(rolling=rolling, seconds=elapsed, plies=moves, games=len(records),
-                    inference_rows=sum(p.rows for p in policies), trace_sha256=trace_hash,
+                    inference_rows=sum(p.rows for p in policies),
+                    physical_rows=sum(p.physical_rows for p in policies), trace_sha256=trace_hash,
                     metrics=metrics, records=ordered)
 
     for mode in dict.fromkeys(args.order):
@@ -101,13 +104,13 @@ def benchmark(args):
     results = []
     for mode in args.order:
         result = run(args.pairs, specs["max_moves"], mode == "B")
-        if results and any(result[k] != results[0][k] for k in ("trace_sha256", "records", "metrics")):
-            raise RuntimeError("A/B diverged: compare the first mismatched trace before accepting timings")
         results.append(result)
         print(json.dumps({k: v for k, v in result.items() if k not in ("records", "metrics")}), flush=True)
         args.output.write_text(json.dumps(dict(device=args.device, torch=torch.__version__,
             manifest_sha256=file_hash(args.manifest), setups_sha256=file_hash(args.setups),
             slots=args.envs, cpu_threads=args.threads, results=results), indent=2, allow_nan=False) + "\n")
+        if any(result[k] != results[0][k] for k in ("trace_sha256", "records", "metrics")):
+            raise RuntimeError("A/B diverged: compare the first mismatched trace before accepting timings")
 
 
 if __name__ == "__main__":

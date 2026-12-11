@@ -103,6 +103,41 @@ def _sample_uniform(legal, seeds, ply):
     return (cumulative > threshold).to(torch.int32).argmax(dim=-1).to(torch.int32)
 
 
+class EvaluationPolicy:
+    """Forward a frozen policy and return its log probabilities to the sampling device."""
+
+    def __init__(self, policy, *, batch_width=None):
+        self.policy = policy.eval()
+        self.batch_width = batch_width
+        self.physical_rows = 0
+        self.device = next(policy.parameters()).device
+        self.uses_global_summary = policy.uses_global_summary
+        self.identity_encoding = policy.identity_encoding
+        self.rows = 0
+
+    def eval(self):
+        self.policy.eval()
+        return self
+
+    def __call__(self, spatial, global_, legal, *, actions):
+        count = len(spatial)
+        width = self.batch_width or count
+        if width < count:
+            raise ValueError("Inference width cannot be smaller than the active batch")
+        self.rows += count
+        self.physical_rows += width
+        if count < width:
+            # Different GEMM shapes can straddle the same CDF boundary.
+            # Repeat a valid row only for the forward pass. Never sample it.
+            index = torch.arange(width, device=spatial.device).clamp_max_(count - 1)
+            spatial, global_, legal, actions = (
+                tensor.index_select(0, index) for tensor in (spatial, global_, legal, actions)
+            )
+        out = self.policy(spatial.to(self.device), global_.to(self.device),
+                          legal.to(self.device), actions=actions.to(self.device))
+        return {"log_probs": out["log_probs"][:count].to(spatial.device)}
+
+
 def _policy_actions(policy, spatial, global_, legal, seeds, ply, greedy, stream=0):
     # Supplying actions prevents the forward path from sampling through the
     # process-global generator or replacing nonfinite logits with a fallback.
