@@ -267,7 +267,7 @@ def build_legal_mask_batch_gpu(
 # collect_rollout_gpu
 # ---------------------------------------------------------------------------
 
-def _policy_act(policy, sp, gl, lm, chunk_size: int = 0, *, defer_first_policy=False):
+def _policy_act(policy, sp, gl, lm, chunk_size: int = 0):
     """Call ``policy.act``, optionally chunked along the env batch dim.
 
     Peak activation memory for the ~10M move net scales with the env
@@ -276,20 +276,19 @@ def _policy_act(policy, sp, gl, lm, chunk_size: int = 0, *, defer_first_policy=F
     """
     n = int(sp.shape[0])
     cs = int(chunk_size or 0)
-    kwargs = {"defer_first_policy": True} if defer_first_policy else {}
     if cs <= 0 or n <= cs:
-        return policy.act(sp, gl, lm, **kwargs)
+        return policy.act(sp, gl, lm)
     actions, log_probs, values, ents, first_stats, behavior_logs = [], [], [], [], [], []
     for start in range(0, n, cs):
         sl = slice(start, min(start + cs, n))
-        action, log_prob, value = policy.act(sp[sl], gl[sl], lm[sl], **kwargs)
+        action, log_prob, value = policy.act(sp[sl], gl[sl], lm[sl])
         actions.append(action)
         log_probs.append(log_prob)
         values.append(value)
         ent = getattr(policy, "_last_entropy_t", None)
         if ent is not None:
             ents.append(ent)
-        if not defer_first_policy and getattr(policy, "track_first_policy", False):
+        if getattr(policy, "track_first_policy", False):
             first_stats.append(policy._last_first_policy_stats)
         if getattr(policy, "track_behavior_policy", False):
             behavior_logs.append(policy._last_behavior_log_probs)
@@ -787,9 +786,6 @@ def collect_rollout_gpu_v2(
     if game_progress is not None:
         game_progress.begin(rollout_world, T, reset_seed=seed_base)
     callbacks_enabled = on_termination is not None or on_reset is not None
-    # The same-seat learner already retains the exact action distribution.
-    # Only opening rows need the source reductions and 16,641-way top-k.
-    defer_first_policy = same_seat and getattr(game_progress, "track_first_policy", False)
 
     step_counter = 0
     from junqi_rl.networks.combat_features import CombatFeatureMetrics
@@ -820,7 +816,6 @@ def collect_rollout_gpu_v2(
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=autocast_dtype):
             actions_can, log_probs, values = _policy_act(
                 policy, obs_sp_t, obs_gl_t, lm_t, chunk_size=act_chunk_size,
-                defer_first_policy=defer_first_policy,
             )
         log_probs_t = log_probs.detach().to(torch.float32)
         values_t = values.detach().to(torch.float32)
@@ -905,11 +900,7 @@ def collect_rollout_gpu_v2(
         # Capture the action that was actually applied to the live game. This
         # is used only for completed-game opening diagnostics and has no
         # influence on the policy loss.
-        if defer_first_policy:
-            game_progress.record_action(actions_can, ~done_t,
-                behavior_log_probs=policy._last_behavior_log_probs,
-                legal_mask=lm_t, entropy=ent_t)
-        elif game_progress is not None:
+        if game_progress is not None:
             game_progress.record_action(actions_can, ~done_t,
                 policy_stats=getattr(policy, "_last_first_policy_stats", None))
 

@@ -10,12 +10,12 @@ SUM and MAX for reporting are batched separately at the end of the epoch.
 The maximum is still taken across ranks per row before averaging over rows.
 The threshold comes from the same global advantage history.
 
-Only new games need source probabilities and top-two opening probabilities.
-The collector reuses its behavior distribution. CUDA batches this diagnostic
-in a temporary window of at most eight plies with the 192-environment
-configuration (about 122 MiB). CPU filters immediately. Sampling, full-policy
-entropy, and the four pending decisions for same-seat returns are unchanged.
-The scratch window and gradient storage are excluded from checkpoints.
+With `track_first_policy` enabled, each inference chunk computes opening
+statistics directly from the probabilities used for sampling. The collector
+preserves chunk order and records the first live action's statistics for each
+game. Checkpoints retain the ten statistics for each active game. The four
+pending decisions for same-seat returns retain their behavior distributions
+independently of opening diagnostics.
 
 The regular training log retains per-rank `fps` and adds estimated global
 plies/s, completed games/hour, and mean collection and learner wall times
