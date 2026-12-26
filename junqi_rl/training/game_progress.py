@@ -87,6 +87,26 @@ class GameProgress:
         self.track_first_policy = track_first_policy
         self.first_policy_stats = torch.zeros((num_envs, 10), device=self.device)
 
+    def inherit_reference_totals(self, row, *, rank, world_size):
+        """Start fresh boards under a new lineage, preserving the parent's game ledger."""
+        if self.initialized or self.completed_games or self.environment_steps:
+            raise ValueError("Only a fresh game tracker may inherit reference totals")
+        games = row["completed_games"]
+        if row["tracked_environment_steps"] % world_size:
+            raise ValueError("Parent step count cannot be split across ranks")
+        for name in ("termination_reasons", "winners", "first_action_counts", "first_source_counts"):
+            if sum(row[name].values()) != games:
+                raise ValueError(f"Inconsistent parent {name}")
+        self.environment_steps = row["tracked_environment_steps"] // world_size
+        # The journal has global histograms only. Count them once, as on 8 -> 16 expansion.
+        if rank == 0:
+            self.completed_games = games
+            self.total_game_moves = row["total_completed_game_moves"]
+            self.reasons.update(row["termination_reasons"])
+            self.winners.update(row["winners"])
+            self.first_action_counts.update({int(k): v for k, v in row["first_action_counts"].items()})
+            self.first_source_counts.update({int(k): v for k, v in row["first_source_counts"].items()})
+
     def begin(self, world, steps, *, reset_seed):
         # The runtime contract fixes the reset mode across all pool revisions,
         # including games started before an older checkpoint was saved.

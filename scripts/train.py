@@ -201,6 +201,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Checkpoint to resume from",
     )
     # Flat overrides — common fields
+    parser.add_argument("--fork_reference_export", default=None,
+                        help="Baseline weights beside game_progress.jsonl, fresh marginal and optimizers")
     parser.add_argument("--num_envs", type=int, default=None)
     parser.add_argument("--steps_per_env", type=int, default=None)
     parser.add_argument("--use_gpu_rollout", action="store_true", default=None,
@@ -351,7 +353,7 @@ def train(cfg: TrainConfig) -> None:
     n_params = sum(p.numel() for p in policy.parameters())
     if is_rank0:
         print(f"[train] JunqiNet parameters: {n_params:,}")
-        if not cfg.resume:
+        if not cfg.resume and not cfg.fork_reference_export:
             import hashlib
             digest = hashlib.sha256()
             for name, tensor in sorted(policy.state_dict().items()):
@@ -682,6 +684,41 @@ def train(cfg: TrainConfig) -> None:
     start_rollout = 0
     resume_sd = None
     restore_cfg = cfg
+    parent_progress = None
+    if cfg.fork_reference_export:
+        from pathlib import Path
+        from junqi_rl.training.distributed_checkpoint import digest as file_digest, restore_phase
+        from junqi_rl.training.public_marginal import init_from_reference_export
+        with restore_phase("reference fork") as receipt:
+            out = Path(cfg.save_dir)
+            if (out / "game_progress.jsonl").exists() or (out / "ckpt_latest.pt").exists():
+                raise ValueError("Reference fork needs a new save directory")
+            path = Path(cfg.fork_reference_export)
+            parent = torch.load(path, map_location="cpu", weights_only=False)
+            base_games = init_from_reference_export(trainer, arr_trainer, parent)
+            del parent
+            start_rollout = trainer.num_rollout
+            with path.with_name("game_progress.jsonl").open() as journal:
+                for line in journal:
+                    row = json.loads(line)
+                    if row["rollout"] == start_rollout:
+                        parent_progress = row
+                        break
+            if (parent_progress is None or parent_progress["completed_games"] != base_games
+                    or parent_progress["optimizer_updates"] != trainer.num_train_step
+                    or parent_progress["tracked_environment_steps"] !=
+                    start_rollout * world_size * cfg.env.num_envs * cfg.env.steps_per_env):
+                raise ValueError("Reference export and game journal do not match")
+            if base_games >= cfg.target_completed_games or start_rollout >= cfg.total_rollouts:
+                raise ValueError("Reference fork target already reached")
+            receipt.update(parent_sha256=file_digest(path), parent_progress=parent_progress,
+                           setup_updates=arr_trainer._total_batches, marginal_updates=marginal_supervisor.updates,
+                           fresh_optimizers=True, fresh_boards=True)
+            if is_rank0:
+                (out / "policy_initialization.json").write_text(json.dumps(receipt, indent=2))
+                print(f"[fork] Reference games={base_games} rollout={start_rollout} "
+                      f"move_updates={trainer.num_train_step} setup_updates={arr_trainer._total_batches} "
+                      f"marginal_updates={marginal_supervisor.updates} fresh optimizers and boards")
     if cfg.resume:
         if is_rank0:
             print(f"[train] Resuming from {cfg.resume}")
@@ -803,6 +840,9 @@ def train(cfg: TrainConfig) -> None:
         game_progress = GameProgress(cfg.env.num_envs, device, track_arrangements=arr_enabled,
             track_first_policy=cfg.track_first_policy)
         trainer.policy.track_first_policy = cfg.track_first_policy
+        if parent_progress is not None:
+            game_progress.inherit_reference_totals(parent_progress, rank=global_rank, world_size=world_size)
+            legacy_environment_steps = 0
         if resume_sd is not None and "runtime_state" in resume_sd:
             runtime = resume_sd["runtime_state"]
             with restore_phase("runtime", distributed_reference):

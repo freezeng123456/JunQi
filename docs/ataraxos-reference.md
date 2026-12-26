@@ -124,3 +124,16 @@ same-seat decisions, setup history and advantage history. Global counts
 remain continuous. Future sampled games and floating-point results can
 differ across world sizes. The next save writes sixteen runtime shards.
 Only same-size resume and 8-to-16 expansion are supported.
+
+## New BeliefNet branch from a reference weights export
+
+For an archived baseline with no optimizer shards, pass
+`--fork_reference_export /shared/control/weights_020000928.pt` to the
+marginal profile with a new output directory. Place the original matching
+`game_progress.jsonl` beside the export. The branch inherits raw and EMA
+move and setup weights, schedule clocks and cumulative game statistics.
+The historical histograms reside on rank zero, so use the global total.
+New boards, pending decisions, advantage history, setup buffers, AdamW
+states and the marginal network start fresh. The new marginal projection
+starts at zero. To resume a saved branch later, use only `--resume` and
+the numbered training checkpoint with all its runtime shards.

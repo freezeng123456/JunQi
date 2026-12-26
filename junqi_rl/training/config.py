@@ -141,6 +141,8 @@ class TrainConfig:
     early_stop_min_rollout: int = 100
 
     resume: str = ""
+    fork_reference_export: str = ""
+    """Start a marginal branch from raw move/setup weights and the matching game journal."""
     init_policy: str = ""
     """Optional matching policy-only checkpoint; starts a fresh optimizer/run."""
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
@@ -343,6 +345,11 @@ def validate_config(cfg: TrainConfig) -> None:
         raise ValueError("opening monitoring requires counted GPU training")
     if type(cfg.net.use_global_summary) is not bool:
         raise ValueError("net.use_global_summary must be a boolean")
+    if cfg.fork_reference_export:
+        if cfg.resume or cfg.init_policy:
+            raise ValueError("fork_reference_export cannot be mixed with resume or init_policy")
+        if cfg.reference_profile != "ataraxos_marginal_distributed" or not cfg.target_completed_games:
+            raise ValueError("fork_reference_export requires counted distributed marginal training")
     if cfg.resume and cfg.init_policy:
         raise ValueError("resume and init_policy are mutually exclusive")
     if cfg.target_completed_games < 0 or cfg.checkpoint_keep < 0 or min(cfg.save_every_games, cfg.eval_every_games) <= 0:

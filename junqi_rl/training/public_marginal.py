@@ -153,3 +153,53 @@ def fork_reference(trainer, cfg, parent):
     parent["ema"]["model"].update(additions)
     parent["checkpoint_meta"] = current_checkpoint_metadata(trainer.policy)
     return restore_cfg
+
+
+def init_from_reference_export(trainer, arr_trainer, parent) -> int:
+    """Start a fresh marginal run using both actors and the parent schedule clocks.
+
+    A weights export has no Adam moments or live games. Leave the new optimizers
+    and marginal branch untouched. Return the parent game count for provenance.
+    """
+    from dataclasses import replace
+    from junqi_rl.checkpoint_compat import validate_policy_checkpoint
+    from junqi_rl.networks.junqi_net import JunqiNet
+
+    cfg = parent.get("train_cfg", {})
+    caps = parent.get("capabilities", {})
+    setup = parent.get("arrangement", {}).get("trainer", {})
+    if (cfg.get("reference_profile") != "ataraxos_v100_distributed"
+            or cfg.get("net", {}).get("backbone") != "ataraxos"
+            or cfg["net"].get("marginal_identity", False)
+            or caps.get("training_resume") is not False
+            or caps.get("move_inference") is not True or caps.get("setup_inference") is not True
+            or any(k in parent for k in ("optimizer", "runtime_state", "belief"))
+            or "optimizer" in setup or "optim" in setup):
+        raise ValueError("Expected a non-marginal reference weights export")
+    if (trainer.policy.marginal is None or arr_trainer is None
+            or trainer.optimizer.state or arr_trainer.optim.state
+            or trainer.ema is None or arr_trainer.ema is None
+            or torch.count_nonzero(trainer.policy.marginal_proj.weight)):
+        raise ValueError("A marginal fork requires fresh move and setup trainers with EMA")
+    games, rollout = parent.get("completed_games"), parent.get("num_rollout")
+    steps, batches = parent.get("num_train_step"), setup.get("total_batches")
+    if any(type(n) is not int or n <= 0 for n in (games, rollout, steps, batches)):
+        raise ValueError("Reference export is missing positive game or update counters")
+    if any(not state.get("ema") or state["ema"]["updates"] != rollout for state in (parent, setup)):
+        raise ValueError("Reference export requires both EMA clocks at the saved rollout")
+
+    # Require an exact baseline match before adding the new branch to either actor.
+    with torch.random.fork_rng(devices=[]):
+        baseline = JunqiNet(replace(trainer.policy.cfg, marginal_identity=False))
+    validate_policy_checkpoint(baseline, parent, source="reference export")
+    validate_policy_checkpoint(baseline, dict(parent, policy=parent["ema"]["model"]),
+                               source="reference EMA export")
+    additions = {k: v for k, v in trainer.policy.state_dict().items()
+                 if k.startswith(("marginal.", "marginal_proj."))}
+    trainer.policy.load_state_dict({**parent["policy"], **additions})
+    trainer.ema.load_state_dict(dict(parent["ema"], model={**parent["ema"]["model"], **additions}))
+    arr_trainer.net.load_state_dict(setup["net"])
+    arr_trainer.ema.load_state_dict(setup["ema"])
+    trainer.num_rollout, trainer.num_train_step = rollout, steps
+    arr_trainer._total_batches = batches
+    return games
