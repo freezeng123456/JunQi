@@ -165,7 +165,16 @@ def _worker(rank, rendezvous, directory):
         assert sorted(x for rows in sync.objects(seen) for x in rows)==sorted(list(range(7))*2)
         # Durable rank-specific runtime and exact RNG round trip.
         from junqi_rl.training.checkpoint import save_checkpoint
-        from junqi_rl.training.distributed_checkpoint import load_runtime
+        from junqi_rl.training.distributed_checkpoint import load_runtime, restore_phase
+        with restore_phase("learner") as receipt:
+            receipt["rollout"] = 100
+        with pytest.raises(RuntimeError, match="different learner checkpoints"):
+            with restore_phase("learner") as receipt:
+                receipt["rollout"] = rank
+        with pytest.raises(RuntimeError, match="rank 1: OSError: missing shard"):
+            with restore_phase("runtime"):
+                if rank == 1:
+                    raise OSError("missing shard")
         from junqi_rl.training.game_progress import capture_rng, restore_rng
         rng=np.random.default_rng(rank+3)
         learner.runtime_state_provider=lambda:dict(games={'completed_games':rank+1},rng=capture_rng(rng))

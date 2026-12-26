@@ -41,6 +41,8 @@ def test_independent_seat_reset_is_product_of_banks_and_resumes(isolated_world):
     banks=pool.reshape(8,4,30)
     indices=np.stack([np.array([next(i for i in range(8) if np.array_equal(row,banks[i,s]))
                                 for row in types[:,s]]) for s in range(4)],axis=1)
+    from junqi_rl.training.game_progress import setup_seat_indices
+    np.testing.assert_array_equal(indices, [setup_seat_indices(i, 25, 8) for i in range(128)])
     assert (indices!=indices[:,:1]).any(1).mean()>.9
     cuda.upload_setup_pool(pool,False)
     world.reset_from_setup_pool(seed=25)

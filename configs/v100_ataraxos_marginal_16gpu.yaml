@@ -1,0 +1,6 @@
+extends: v100_ataraxos_reference_16gpu.yaml
+reference_profile: ataraxos_marginal_distributed
+save_dir: exps/ataraxos_reference_16gpu/marginal
+export_milestone_weights: false
+net:
+  marginal_identity: true

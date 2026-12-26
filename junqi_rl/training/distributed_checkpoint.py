@@ -1,4 +1,5 @@
 """Commit shared learner weights only after all rank runtime shards are durable."""
+from contextlib import contextmanager
 from pathlib import Path
 import hashlib
 import json
@@ -37,19 +38,90 @@ def save_runtime(checkpoint_path, provider):
                 games=dict(completed_games=sum(s['completed_games'] for s in shards)))
 
 
-def load_runtime(checkpoint_path, state):
+@contextmanager
+def restore_phase(phase, distributed=True):
+    """Finish local work on all ranks before any rank enters the next phase."""
+    receipt = {}
+    if not distributed:
+        yield receipt
+        return
+    error = None
+    try:
+        yield receipt
+    except Exception as exc:
+        error = f"rank {dist.get_rank()}: {type(exc).__name__}: {exc}"
+    results = objects((error, receipt))
+    errors = [message for message, _ in results if message]
+    if errors:
+        raise RuntimeError(f"Distributed {phase} restore failed: " + "; ".join(errors))
+    if any(info != receipt for _, info in results):
+        raise RuntimeError(f"Ranks read different {phase} checkpoints")
+
+
+def _child_rng(parent, rank):
+    """Fork the second worker deterministically, without cloning any stream."""
+    import random
+    import numpy as np
+
+    h = hashlib.sha256(f"junqi/expand/{rank}".encode())
+    for stream in [parent["torch_cpu"], *parent["torch_cuda"]]:
+        h.update(stream.cpu().numpy().tobytes())
+    seed = int.from_bytes(h.digest()[:8], "little")
+    cuda = []
+    if parent["torch_cuda"]:
+        if parent.get("cuda_scope") != "rank" or len(parent["torch_cuda"]) != 1:
+            raise ValueError("Expansion requires a rank-local CUDA RNG")
+        cuda = [torch.Generator(device="cuda").manual_seed(seed).get_state()]
+    return dict(cuda_scope=parent.get("cuda_scope", "all"),
+                python=random.Random(seed).getstate(),
+                numpy=np.random.RandomState(seed % 2**32).get_state(),
+                minibatch=np.random.default_rng(seed).bit_generator.state,
+                torch_cpu=torch.Generator().manual_seed(seed).get_state(),
+                torch_cuda=cuda)
+
+
+def load_runtime(checkpoint_path, state, *, cfg=None):
+    """Read the local shard, or one half of a validated 8-worker snapshot."""
+    from .ataraxos_contract import setup_group_size
+
     world, rank = dist.get_world_size(), dist.get_rank()
-    if state.get('version') != 2 or state.get('world_size') != world:
-        raise ValueError('Exact distributed resume requires the same world size and rank runtime shards')
-    if len(state['shards']) != world or [s['rank'] for s in state['shards']] != list(range(world)):
+    source_world = state.get('world_size')
+    expand = (source_world == 8 and world == 16 and cfg is not None
+              and setup_group_size(cfg) == 2)
+    if state.get('version') != 2 or (source_world != world and not expand):
+        raise ValueError('Exact distributed resume requires the same world size or a supported 8 to 16 expansion')
+    shards = state['shards']
+    if [s['rank'] for s in shards] != list(range(source_world)):
         raise ValueError('Invalid rank runtime manifest')
-    item = state['shards'][rank]
+    if sum(s['completed_games'] for s in shards) != state['games']['completed_games']:
+        raise ValueError('Rank game counts do not match the manifest')
+    item = shards[rank // 2 if expand else rank]
     if Path(item['file']).name != item['file']:
         raise ValueError('Runtime shard must be adjacent to checkpoint')
     path = Path(checkpoint_path).parent / item['file']
     if digest(path) != item['sha256']:
-        raise ValueError(f'Runtime shard checksum mismatch: rank {rank}')
-    return torch.load(path, map_location='cpu', weights_only=False)
+        raise ValueError(f'Runtime shard checksum mismatch: rank {item["rank"]}')
+    runtime = torch.load(path, map_location='cpu', weights_only=False)
+    if runtime['games']['completed_games'] != item['completed_games']:
+        raise ValueError('Rank game count does not match the saved shard')
+    if not expand:
+        return runtime
+
+    from .game_progress import runtime_contract
+    from .runtime_split import split_runtime
+    # Only the local partition changes. Validate the entire old contract before
+    # setting the new one, including the original rank's environment seed.
+    expected = runtime_contract(cfg)
+    expected['env']['num_envs'] *= 2
+    expected['arrangement']['n_arr'] *= 2
+    expected['arrangement']['ppo']['batch_size'] *= 2
+    expected['reference_learning']['ppo']['minibatch_size'] *= 2
+    if runtime['contract'] != expected:
+        raise ValueError('8 to 16 runtime contract mismatch')
+    result = split_runtime(runtime, rank % 2, runtime_contract(cfg))
+    if rank % 2:
+        result['rng'] = _child_rng(runtime['rng'], rank)
+    return result
 
 
 def remove_shards(checkpoint_path):

@@ -79,3 +79,48 @@ production restores max 4000 actions and the checked reference configuration.
 
 This baseline establishes an auditable training recipe. Opening diversity and
 playing strength remain experimental outcomes, not acceptance assertions.
+
+## Continuing an eight-rank run on sixteen GPUs
+
+Choose `configs/v100_ataraxos_reference_16gpu.yaml` for the baseline or
+`configs/v100_ataraxos_marginal_16gpu.yaml` for the public marginal model.
+Both presets inherit the 8-GPU recipe and set an absolute target of 100M
+completed games. Override the target for shorter runs.
+
+| Per rollout unless noted | 8 GPUs | 16 GPUs |
+| --- | ---: | ---: |
+| Environments per rank | 192 | 96 |
+| Global environment steps | 1,536 × 400 | 1,536 × 400 |
+| Global marginal observations (when enabled) | 11 × 128 | 11 × 128 |
+| Setup draws per seat | 8 × 125 | 8 × 125 |
+| Global setup PPO batch | 8 × 128 | 16 × 64 |
+
+Each pair of adjacent ranks shares one original setup bank. Both workers
+collect outcomes and train on disjoint portions of the ready rows. Each
+finished game credits the four lineups actually selected by the independent
+CUDA seat draws. This corrects the previous single-row reward attribution on
+both world sizes. It only affects future updates.
+
+Use a **numbered training checkpoint** and all eight adjacent
+`ckpt_*.rankNNN.<revision>.runtime.pt` files named in its manifest on a shared
+filesystem. A weights-only export lacks optimizer and live game state.
+Keep the source directory intact and use a new shared output directory.
+For two allocated eight-GPU nodes, run once per node with a common master
+address and port and a distinct node rank (0 or 1). Use the same CUDA build
+and determinism settings as the source run.
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  scripts/train.py --config configs/v100_ataraxos_reference_16gpu.yaml \
+  --resume "$SOURCE_CHECKPOINT" --save_dir "$NEW_RUN_DIR"
+```
+
+Rank `2r` owns the first 96 lanes of old rank `r` and retains its RNG and
+cumulative game ledger. Rank `2r+1` owns the second 96 lanes and starts a
+deterministic child RNG stream. Both retain their live game IDs, pending
+same-seat decisions, setup history and advantage history. Global counts
+remain continuous. Future sampled games and floating-point results can
+differ across world sizes. The next save writes sixteen runtime shards.
+Only same-size resume and 8-to-16 expansion are supported.

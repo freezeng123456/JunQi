@@ -1,0 +1,16 @@
+# Continue the 8-rank reference campaign with the same global rollout.
+extends: v100_ataraxos_reference_8gpu.yaml
+distributed_world_size: 16
+save_dir: exps/ataraxos_reference_16gpu/control
+total_rollouts: 250000
+target_completed_games: 100000000
+save_every_games: 500000
+write_training_games: false
+env:
+  num_envs: 96
+ppo:
+  minibatch_size: 96
+arr:
+  n_arr: 250  # per-rank budget, generated once per pair in four equal seat banks
+  ppo:
+    batch_size: 64

@@ -75,3 +75,34 @@ def test_paired_interval_preserves_layout_dependence():
         paired_score_interval(rows[:-1])
     with pytest.raises(ValueError, match='duplicate'):
         paired_score_interval(rows + [rows[0]])
+
+
+def test_independent_seat_credit_uses_the_actual_four_lineups_after_resume():
+    import hashlib
+    pool = np.repeat(np.arange(8, dtype=np.int8), 120).reshape(8, 120)
+    world = SimpleNamespace(
+        state=SimpleNamespace(max_num_moves=4000), independent_setup_seats=True,
+        setup_pool_revision=0, setup_pool_snapshot=lambda: pool.copy(),
+        setup_pool_hashes=lambda: [hashlib.sha256(row.tobytes()).hexdigest() for row in pool],
+        move_counter_torch=lambda: torch.tensor([5, 8]),
+        moves_since_last_combat_torch=lambda: torch.zeros(2, dtype=torch.long),
+    )
+    games = GameProgress(2, "cpu", track_arrangements=True)
+    games.begin(world, 1, reset_seed=25)
+    saved = games.state_dict()
+    games = GameProgress(2, "cpu", track_arrangements=True)
+    games.load_state_dict(saved)
+    # Both live games still belong to the previous bank, including the mode
+    # of a version-6 checkpoint that predates independent credit accounting.
+    pool[:] = 9
+    world.setup_pool_revision += 1
+    games.begin(world, 1, reset_seed=73)
+    games.record(world, dict(winner_team=torch.tensor([0, 1]),
+                 draw=torch.zeros(2, dtype=torch.bool)), torch.ones(2, dtype=torch.bool), 0)
+    rows = games.finish(2)
+    indices = [[5, 6, 3, 2], [1, 1, 5, 2]]
+    assert [r["setup_seat_indices"] for r in rows] == indices
+    expected = np.repeat(np.array(indices, dtype=np.int8), 30, axis=1)
+    np.testing.assert_array_equal(games.completed_setups, expected)
+    assert [r["initial_setup_sha256"] for r in rows] == [
+        hashlib.sha256(row.tobytes()).hexdigest() for row in expected]

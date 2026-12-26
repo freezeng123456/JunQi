@@ -149,6 +149,9 @@ def setup_epoch(trainer,buffer,on_optimizer_step=None):
     """Shuffle every ready setup globally; no truncation or repeated padding."""
     from junqi_rl.arrangement.buffer import Batch
     ready=buffer.ready_flags
+    pair = getattr(buffer, "setup_pair", None)
+    if pair is not None:
+        ready = pair.ready_rows(ready)
     mapping=dict(arrangements='arrangements',seat_idx='seat_idx',log_probs='log_probs',
                  returns='val_est',reg_returns='reg_val_est',advantages='adv_est')
     data={}

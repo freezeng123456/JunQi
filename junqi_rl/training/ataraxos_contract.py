@@ -32,6 +32,13 @@ REFERENCE = {
 }
 
 
+def setup_group_size(cfg):
+    """On 16 workers retain eight independent banks of 125 layouts per seat."""
+    if cfg.reference_profile.endswith('_distributed') and cfg.distributed_world_size == 16:
+        return 2
+    return 1
+
+
 def validate_reference(cfg):
     marginal = cfg.reference_profile == 'ataraxos_marginal_distributed'
     if cfg.net.marginal_identity != marginal or cfg.ppo.net.marginal_identity != marginal:
@@ -42,6 +49,11 @@ def validate_reference(cfg):
     world = cfg.distributed_world_size if cfg.reference_profile.endswith('_distributed') else 1
     if world not in (1,2,4,8,16):
         raise ValueError('Unsupported reference world size')
+    if setup_group_size(cfg) > 1:
+        if not (cfg.ppo.train_chunk_size and cfg.arr.ppo.train_chunk_size):
+            raise ValueError("Shared setup pools require the distributed chunk learner")
+        if cfg.ppo.minibatch_size != cfg.env.num_envs:
+            raise ValueError("Reference timestep batches require one local environment row")
     for key, expected in REFERENCE.items():
         if key in ('env.num_envs','arr.n_arr','arr.ppo.batch_size'):
             expected //= world

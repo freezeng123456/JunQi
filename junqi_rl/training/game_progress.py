@@ -6,6 +6,7 @@ per-move path; only completed rows are downloaded at a rollout boundary.
 from __future__ import annotations
 
 import copy
+import hashlib
 import math
 import random
 import uuid
@@ -15,14 +16,44 @@ import numpy as np
 import torch
 
 
-def setup_pool_index(env, seed, pool_size):
-    """Mirror reset_terminated_envs_kernel's uint64 pool selection."""
-    mask = (1 << 64) - 1
-    h = (env * 2654435761 + seed) & mask
+_MASK64 = (1 << 64) - 1
+
+
+def reset_seed_for_offset(seed, offset):
+    """Keep CUDA's hash(env + offset, seed) when a rank owns a slice of lanes."""
+    return seed + offset * 2654435761
+
+
+def global_game_id(local_id, rank, world_size, num_envs, group_size):
+    """Retain the original serial, lane and pool numbering after partitioning."""
+    serial, lane = divmod(local_id, num_envs)
+    pool, part = divmod(rank, group_size)
+    original = (serial * group_size + part) * num_envs + lane
+    return original * (world_size // group_size) + pool
+
+
+def _pool_hash(env, seed):
+    h = reset_seed_for_offset(seed, env) & _MASK64
     h ^= h >> 17
-    h = (h * 0xbf58476d1ce4e5b9) & mask
-    h ^= h >> 31
-    return h % pool_size
+    h = (h * 0xbf58476d1ce4e5b9) & _MASK64
+    return h ^ (h >> 31)
+
+
+def setup_pool_index(env, seed, pool_size):
+    """Mirror the paired-bank reset in reset_terminated_envs_kernel."""
+    return _pool_hash(env, seed) % pool_size
+
+
+def setup_seat_indices(env, seed, pool_size):
+    """Mirror the four independent seat draws in game_state.cu."""
+    h = _pool_hash(env, seed)
+    indices = []
+    for seat in range(4):
+        z = (h + 0x9e3779b97f4a7c15 * (seat + 1)) & _MASK64
+        z = ((z ^ (z >> 30)) * 0xbf58476d1ce4e5b9) & _MASK64
+        z = ((z ^ (z >> 27)) * 0x94d049bb133111eb) & _MASK64
+        indices.append((z ^ (z >> 31)) % pool_size)
+    return indices
 
 
 class GameProgress:
@@ -57,6 +88,9 @@ class GameProgress:
         self.first_policy_stats = torch.zeros((num_envs, 10), device=self.device)
 
     def begin(self, world, steps, *, reset_seed):
+        # The runtime contract fixes the reset mode across all pool revisions,
+        # including games started before an older checkpoint was saved.
+        self.independent_seats = getattr(world, "independent_setup_seats", False)
         revision = getattr(world, "setup_pool_revision", 0)
         if self.pool_hashes is None or revision != self.pool_revision:
             if self.pool_hashes is not None:
@@ -143,13 +177,24 @@ class GameProgress:
         for row_index, (_, game_id, moves, winner, reason, initial_seed, env_steps, generation, first_action) in enumerate(rows):
             label = self.REASONS[reason]
             pool = self.pool_history[generation]
-            pool_index = setup_pool_index(game_id % self.num_envs, initial_seed, len(pool["hashes"]))
+            lane = game_id % self.num_envs
+            size = len(pool["hashes"])
+            if self.independent_seats and self.track_arrangements:
+                indices = setup_seat_indices(lane, initial_seed, size)
+                setup = pool["setups"].reshape(size, 4, 30)[indices, np.arange(4)].reshape(120)
+                setup_hash = hashlib.sha256(setup.tobytes()).hexdigest()
+                pool_index = None  # No single row represents four independent seats.
+            else:
+                pool_index = setup_pool_index(lane, initial_seed, size)
+                setup_hash = pool["hashes"][pool_index]
+                if self.track_arrangements:
+                    setup = pool["setups"][pool_index]
             first_action = int(first_action)
             first_source = first_action // 129 if first_action >= 0 else -1
             first_destination = first_action % 129 if first_action >= 0 else -1
             records.append(dict(lineage_id=self.lineage_id, game_id=game_id,
                 moves=moves, winner_team=winner, termination_reason=label,
-                initial_setup_sha256=pool["hashes"][pool_index],
+                initial_setup_sha256=setup_hash,
                 setup_pool_index=pool_index, setup_reset_seed=initial_seed,
                 tracked_environment_steps=env_steps, ending_rollout=rollout,
                 first_action=first_action, first_source=first_source,
@@ -160,7 +205,9 @@ class GameProgress:
                     raise ValueError("completed game has missing/nonfinite first policy statistics")
                 records[-1]["first_policy"] = dict(zip(POLICY_FIELDS, stats))
             if self.track_arrangements:
-                setups.append(pool["setups"][pool_index])
+                setups.append(setup)
+                if self.independent_seats:
+                    records[-1]["setup_seat_indices"] = indices
                 records[-1].update(setup_source="arrangement_policy", setup_generation=generation)
             self.reasons[label] += 1
             self.winners[str(winner)] += 1

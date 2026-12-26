@@ -76,8 +76,8 @@ def _init_distributed(cfg: "TrainConfig") -> tuple[int, int, int]:
     rank-aware values:
 
     * ``cfg.device`` is set to ``cuda:<local_rank>``
-    * ``cfg.env.seed`` is offset by ``global_rank * 10_000`` so each rank
-      generates distinct rollout trajectories (data-parallel diversity)
+    * ``cfg.env.seed`` follows the logical setup bank. Each worker offsets
+      the reset hash by its own starting lane inside that bank.
     * ``cfg.seed`` similarly offset for per-rank RNG reproducibility
 
     No-op for single-process runs.
@@ -95,7 +95,7 @@ def _init_distributed(cfg: "TrainConfig") -> tuple[int, int, int]:
         cfg.device = f"cuda:{local_rank}"
     else:
         cfg.device = "cpu"
-    cfg.env.seed = cfg.env.seed + global_rank * 10_000
+    cfg.env.seed += (global_rank // setup_group_size(cfg)) * 10_000
     cfg.seed = cfg.seed + global_rank * 10_000
     return world_size, global_rank, local_rank
 
@@ -122,7 +122,9 @@ from junqi_rl.networks.arrangement_net import (
 )
 from junqi_rl.networks.junqi_net import JunqiNet, JunqiNetConfig
 from junqi_rl.arrangement.buffer import ArrangementBuffer
-from junqi_rl.arrangement.sampling import generate_arrangements
+from junqi_rl.training.ataraxos_contract import setup_group_size
+from junqi_rl.training.game_progress import reset_seed_for_offset, global_game_id
+from junqi_rl.training.setup_pair import SetupPair
 from junqi_rl.training import (
     PPOConfig,
     PPOTrainer,
@@ -255,6 +257,10 @@ def train(cfg: TrainConfig) -> None:
             or cfg.ppo.advantage_normalization != 'raw' or not cfg.arr.ppo.train_chunk_size):
         raise ValueError("Distributed reference requires same-seat counted self-play with setup, global history, raw filtered rows, and offline evaluation")
     from junqi_rl.training import distributed_reference as distributed
+
+    bank_workers = setup_group_size(cfg)
+    first_lane = (global_rank % bank_workers) * cfg.env.num_envs
+    reset_seed = reset_seed_for_offset(cfg.env.seed, first_lane)
 
     # ``compact_history`` is process-local: every DDP rank owns a distinct
     # GpuRollout, CUDA device, history allocation, and minibatch reconstruction
@@ -586,11 +592,12 @@ def train(cfg: TrainConfig) -> None:
     arr_trainer: ArrangementPPOTrainer | None = None
     arr_buffer: ArrangementBuffer | None = None
     if arr_enabled:
-        if cfg.arr.n_arr % 4 != 0:
+        if (cfg.arr.n_arr * bank_workers) % 4 != 0:
             raise ValueError(
-                f"arr.n_arr must be a multiple of 4 (one sample per seat per pool entry), "
+                f"arr.n_arr must be a multiple of 4 per bank (one sample per seat), "
                 f"got {cfg.arr.n_arr}"
             )
+        setup_pair = SetupPair(bank_workers == 2)
         arr_net = ArrangementNet(cfg.arr.net).to(device)
         n_arr_params = sum(p.numel() for p in arr_net.parameters())
         if is_rank0:
@@ -602,6 +609,7 @@ def train(cfg: TrainConfig) -> None:
             use_cat_vf=cfg.arr.net.use_cat_vf,
             n_vf_cat=cfg.arr.net.n_vf_cat,
         )
+        arr_buffer.setup_pair = setup_pair
         if is_rank0:
             print(f"[train] Arrangement training enabled: n_arr={cfg.arr.n_arr}, "
                   f"pool_size={cfg.arr.pool_size}, "
@@ -677,29 +685,44 @@ def train(cfg: TrainConfig) -> None:
     if cfg.resume:
         if is_rank0:
             print(f"[train] Resuming from {cfg.resume}")
-        # Optimizer loading places moments on each parameter's device while
-        # retaining the CPU scalar counters used by non-capturable AdamW.
-        resume_sd = torch.load(cfg.resume, map_location="cpu", weights_only=False)
-        if marginal_supervisor is not None and resume_sd.get("train_cfg", {}).get("reference_profile") == "ataraxos_v100_distributed":
-            from junqi_rl.training.public_marginal import fork_reference
-            restore_cfg = fork_reference(trainer, cfg, resume_sd)
-        trainer.load_state_dict(resume_sd)
-        if arr_trainer is not None and "arrangement" in resume_sd:
-            arr_sd = resume_sd["arrangement"]
-            arr_trainer.load_state_dict(arr_sd["trainer"])
-            if is_rank0:
-                print("[train] Resumed ArrangementNet state")
-        elif arr_trainer is not None and is_rank0:
-            print("[train] Resume checkpoint has no ArrangementNet state; starting arr fresh")
-        if marginal_supervisor is not None and restore_cfg is cfg and "belief" not in resume_sd:
-            raise ValueError("Marginal resume requires the saved supervised optimizer")
-        if belief_trainer is not None and "belief" in resume_sd:
-            belief_trainer.load_state_dict(resume_sd["belief"])
-            if is_rank0:
-                print("[train] Resumed BeliefNet state")
-        elif belief_trainer is not None and is_rank0:
-            print("[train] Resume checkpoint has no BeliefNet state; starting belief fresh")
-        start_rollout = trainer.num_rollout
+        from junqi_rl.training.distributed_checkpoint import restore_phase
+        with restore_phase("learner", distributed_reference) as receipt:
+            # Optimizer loading places moments on each parameter's device while
+            # retaining the CPU scalar counters used by non-capturable AdamW.
+            resume_sd = torch.load(cfg.resume, map_location="cpu", weights_only=False)
+            if distributed_reference and (
+                "runtime_state" not in resume_sd or "optimizer" not in resume_sd or "arrangement" not in resume_sd
+            ):
+                raise ValueError("Distributed continuation needs a full training checkpoint including "
+                                 "optimizer, arrangement and rank runtime shards, not inference weights")
+            if marginal_supervisor is not None and resume_sd.get("train_cfg", {}).get("reference_profile") == "ataraxos_v100_distributed":
+                from junqi_rl.training.public_marginal import fork_reference
+                restore_cfg = fork_reference(trainer, cfg, resume_sd)
+            trainer.load_state_dict(resume_sd)
+            if arr_trainer is not None and "arrangement" in resume_sd:
+                arr_sd = resume_sd["arrangement"]
+                arr_trainer.load_state_dict(arr_sd["trainer"])
+                if is_rank0:
+                    print("[train] Resumed ArrangementNet state")
+            elif arr_trainer is not None and is_rank0:
+                print("[train] Resume checkpoint has no ArrangementNet state; starting arr fresh")
+            if marginal_supervisor is not None and restore_cfg is cfg and "belief" not in resume_sd:
+                raise ValueError("Marginal resume requires the saved supervised optimizer")
+            if belief_trainer is not None and "belief" in resume_sd:
+                belief_trainer.load_state_dict(resume_sd["belief"])
+                if is_rank0:
+                    print("[train] Resumed BeliefNet state")
+            elif belief_trainer is not None and is_rank0:
+                print("[train] Resume checkpoint has no BeliefNet state; starting belief fresh")
+            start_rollout = trainer.num_rollout
+            if distributed_reference:
+                manifest = resume_sd["runtime_state"]
+                if resume_sd.get("world_size_at_save", manifest["world_size"]) != manifest["world_size"]:
+                    raise ValueError("Learner and runtime world sizes differ")
+                receipt.update(rollout=start_rollout, updates=trainer.num_train_step,
+                               setup_updates=arr_trainer._total_batches,
+                               belief_updates=marginal_supervisor.updates if marginal_supervisor else None,
+                               manifest=manifest)
         if is_rank0:
             print(f"[train] Resumed: rollout={start_rollout}, "
                   f"train_step={trainer.num_train_step}")
@@ -782,15 +805,14 @@ def train(cfg: TrainConfig) -> None:
         trainer.policy.track_first_policy = cfg.track_first_policy
         if resume_sd is not None and "runtime_state" in resume_sd:
             runtime = resume_sd["runtime_state"]
-            if distributed_reference:
-                from junqi_rl.training.distributed_checkpoint import load_runtime, trim_journals
-                runtime = load_runtime(cfg.resume, runtime)
-                if is_rank0:
-                    trim_journals(cfg.save_dir, start_rollout)
-                dist.barrier()
-            legacy_environment_steps = restore_runtime(
-                runtime, env, game_progress, rng, restore_cfg, arr_buffer=arr_buffer,
-                rollout_buffer=rollout)
+            with restore_phase("runtime", distributed_reference):
+                if distributed_reference:
+                    from junqi_rl.training.distributed_checkpoint import load_runtime
+                    runtime = load_runtime(cfg.resume, runtime, cfg=restore_cfg)
+                legacy_environment_steps = restore_runtime(
+                    runtime, env, game_progress, rng, restore_cfg, arr_buffer=arr_buffer,
+                    rollout_buffer=rollout)
+            del runtime
             restored_world = True
             print(f"[games] Restored live games and RNG; rank completed={game_progress.completed_games}")
         elif resume_sd is not None:
@@ -800,10 +822,20 @@ def train(cfg: TrainConfig) -> None:
             old_cfg = resume_sd.get("train_cfg", {}).get("env", {})
             legacy_environment_steps = start_rollout * old_cfg.get("num_envs", cfg.env.num_envs) * old_cfg.get("steps_per_env", cfg.env.steps_per_env)
             print("[games] Legacy checkpoint: completed-game history unknown; starting a new tracked lineage with fresh games")
-        if distributed_reference:
+        if distributed_reference and not restored_world:
             game_progress.lineage_id = distributed.objects(game_progress.lineage_id)[0]
         global_progress = distributed.merge_summaries(distributed.objects(game_progress.summary()))
         completed_games = global_progress['completed_games']
+        if distributed_reference and restored_world:
+            from junqi_rl.training.distributed_checkpoint import trim_journals
+            manifest = resume_sd["runtime_state"]
+            if completed_games != manifest["games"]["completed_games"]:
+                raise ValueError("Restored games do not match the distributed checkpoint")
+            with restore_phase("journal"):
+                if is_rank0:
+                    print(f"[games] Restored {manifest['world_size']} -> {world_size} ranks, "
+                          f"completed={completed_games}, optimizer_updates={trainer.num_train_step}")
+                    trim_journals(cfg.save_dir, start_rollout)
         if cfg.track_first_policy and is_rank0:
             from junqi_rl.training.first_move_metrics import RECENT_GAME_LIMIT, journal_start
             if cfg.write_training_games:
@@ -850,7 +882,7 @@ def train(cfg: TrainConfig) -> None:
             # Ensure old rows are dropped so new ones can be tracked.
             arr_buffer.filter(current_step=rollout_idx)
             # Generate from the current trained arrangement policy.
-            arr_gen = generate_arrangements(
+            arr_gen = setup_pair.generate(
                 n_sample=cfg.arr.n_arr,
                 model=arr_net,
                 rng_seed=cfg.env.seed + rollout_idx * 17,
@@ -996,7 +1028,7 @@ def train(cfg: TrainConfig) -> None:
                 policy=behavior_policy,
                 buffer=rollout,
                 device=device,
-                seed_base=cfg.env.seed + rollout_idx,
+                seed_base=reset_seed + rollout_idx,
                 reset_at_start=(rollout_idx == start_rollout and not restored_world),
                 act_chunk_size=int(getattr(cfg.ppo, "act_chunk_size", 0) or 0),
             )
@@ -1075,8 +1107,7 @@ def train(cfg: TrainConfig) -> None:
         if game_progress is not None:
             records = game_progress.finish(final_rollout)
             if arr_enabled:
-                from junqi_rl.arrangement.credits import credit_completed_games
-                matched = credit_completed_games(arr_buffer, game_progress.completed_setups, records,
+                matched = setup_pair.credit(arr_buffer, game_progress.completed_setups, records,
                     random_opponent=cfg.random_opponent)
                 expected = len(records) * (2 if cfg.random_opponent else 4)
                 if matched != expected:
@@ -1085,10 +1116,14 @@ def train(cfg: TrainConfig) -> None:
             if distributed_reference:
                 for record in records:
                     record['rank'] = global_rank
+                    # Keep historical per-bank journal clocks monotone across expansion.
+                    record['tracked_environment_steps'] *= bank_workers
                     record['local_game_id'] = record['game_id']
-                    record['game_id'] = record['game_id'] * world_size + global_rank
+                    record['game_id'] = global_game_id(
+                        record['local_game_id'], global_rank, world_size, cfg.env.num_envs, bank_workers)
                 records = [r for rank_records in distributed.objects(records) for r in rank_records]
-                records.sort(key=lambda r: (r['tracked_environment_steps'], r['rank'], r['local_game_id']))
+                records.sort(key=lambda r: (
+                    r['tracked_environment_steps'], r['rank'] // bank_workers, r['game_id']))
             global_progress = distributed.merge_summaries(distributed.objects(game_progress.summary()))
             completed_games = global_progress['completed_games']
             if cfg.write_training_games and is_rank0:
@@ -1163,7 +1198,7 @@ def train(cfg: TrainConfig) -> None:
                     arr_buffer.ready_flags.zero_()
             if game_progress is not None:
                 global_credits = distributed.global_count(matched, device)
-                global_buffer_rows = distributed.global_count(len(arr_buffer), device)
+                global_buffer_rows = distributed.global_count(len(arr_buffer) if setup_pair.is_owner else 0, device)
             if game_progress is not None and is_rank0:
                 with open(os.path.join(cfg.save_dir, "arrangement_progress.jsonl"), "a") as out:
                     json.dump(dict(rollout=final_rollout, completed_games=completed_games,

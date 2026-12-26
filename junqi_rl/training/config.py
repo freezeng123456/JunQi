@@ -389,8 +389,9 @@ def validate_config(cfg: TrainConfig) -> None:
         raise ValueError(
             "configuration values must be positive: " + ", ".join(invalid)
         )
-    if cfg.arr.n_arr <= 0 or cfg.arr.n_arr % 4:
-        raise ValueError("arr.n_arr must be a positive multiple of 4")
+    from .ataraxos_contract import setup_group_size
+    if cfg.arr.n_arr <= 0 or (cfg.arr.n_arr * setup_group_size(cfg)) % 4:
+        raise ValueError("arr.n_arr must be a positive multiple of 4 per setup bank")
     if cfg.arr.pool_size < 0:
         raise ValueError("arr.pool_size must be >= 0 (0 = zip-only pairing)")
     if min(cfg.belief.sample_every_steps, cfg.belief.neural_ramp_rollouts,

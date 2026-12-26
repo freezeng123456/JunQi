@@ -10,6 +10,30 @@ from junqi_rl.networks.public_marginal import unknown_cells
 from junqi_rl.training import distributed_reference as distributed
 
 
+# The reference schedule belongs to the global rollout, independent of the
+# number of GPUs. Keep the original eight strata and phase of saved runs.
+_SAMPLE_INTERVAL = 37
+_GLOBAL_BATCH = 128
+_STRATA = 8
+_PHASE_STRIDE = 17
+
+
+def marginal_env_ids(local_envs, rank, world_size, step, updates):
+    """Select global environments, then return only this rank's local indices.
+
+    Ranks hold contiguous slices of the global rollout. The phase depends
+    only on the saved optimizer clock and the step within this rollout.
+    """
+    total = local_envs * world_size
+    if total <= _GLOBAL_BATCH:
+        return np.arange(local_envs)
+    bounds = np.arange(_STRATA + 1) * total // _STRATA
+    offsets = np.arange(_GLOBAL_BATCH // _STRATA) + _PHASE_STRIDE * (updates + step)
+    selected = bounds[:-1, None] + offsets % np.diff(bounds)[:, None]
+    local = selected - rank * local_envs
+    return local[(local >= 0) & (local < local_envs)]
+
+
 def world_labels(soa, env_ids, seats):
     fields = {key: np.asarray(soa[key]).reshape(-1, 120)[env_ids]
               for key in ("alive", "pos_x", "pos_y", "piece_type_arr", "piece_seat_arr")}
@@ -37,10 +61,17 @@ class MarginalSupervisor:
 
     @torch.no_grad()
     def collect(self, *, rollout_world, acting_t, spatial, step, **_):
-        if step % 37:
+        if step % _SAMPLE_INTERVAL:
             return
-        n = len(acting_t)
-        ids = (np.arange(min(16, n)) + 17 * (self.updates + step)) % n
+        if distributed.active():
+            rank, world = torch.distributed.get_rank(), torch.distributed.get_world_size()
+        else:
+            rank, world = 0, 1
+        ids = marginal_env_ids(len(acting_t), rank, world, step, self.updates)
+        if not ids.size:
+            # Keep one entry per global minibatch, even without local data.
+            self.samples.append(None)
+            return
         index = torch.as_tensor(ids, device=spatial.device)
         cells = spatial.index_select(0, index).flatten(2).index_select(2, self.board)
         cells = cells.transpose(1, 2).contiguous()
@@ -54,20 +85,28 @@ class MarginalSupervisor:
 
     def update(self):
         totals = None
-        for cells, labels in self.samples:
-            count = distributed.global_count(int((labels >= 0).sum()), cells.device)
+        device = self.board.device
+        for sample in self.samples:
+            local_count = int((sample[1] >= 0).sum()) if sample is not None else 0
+            count = distributed.global_count(local_count, device)
             if count == 0:
                 continue
             self.optim.zero_grad(set_to_none=True)
-            logits = self.model(cells.float())
-            loss = F.cross_entropy(logits.flatten(0, 1), labels.flatten(), ignore_index=-1, reduction="sum")
-            distributed.fail_together(not torch.isfinite(loss), cells.device, "Nonfinite marginal identity loss")
-            (loss / count).backward()
+            if local_count:
+                cells, labels = sample
+                logits = self.model(cells.float())
+                loss = F.cross_entropy(logits.flatten(0, 1), labels.flatten(), ignore_index=-1, reduction="sum")
+                row = torch.stack((loss.detach(), (labels >= 0).sum(), (logits.argmax(-1) == labels).sum()))
+            else:
+                row = torch.zeros(3, device=device)
+            distributed.fail_together(not torch.isfinite(row[0]), device, "Nonfinite marginal identity loss")
+            if local_count:
+                (loss / count).backward()
+            # Empty ranks contribute zero gradients and receive the same SUM.
             distributed.sum_gradients(self.model)
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0, error_if_nonfinite=True)
             self.optim.step()
             self.updates += 1
-            row = torch.stack((loss.detach(), (labels >= 0).sum(), (logits.argmax(-1) == labels).sum()))
             totals = row if totals is None else totals + row
         self.samples.clear()
         if totals is None:
