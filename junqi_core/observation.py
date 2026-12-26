@@ -1337,12 +1337,10 @@ def _write_combat_memory(
     Layer 1 (45 ch): ``state.combat_memory[observer]`` viewed at every
     enemy alive piece's current cell.
 
-    Layer 2 (5 ch): theory-of-mind — what *opponents* know about my own
-    alive pieces.  Computed by AND-aggregating the two opponent
-    observers' state — this filters to public-only information (DARK
-    rule: any single-opponent fact may be from their own-seat
-    visibility, but AND of two opponents contains public identity and chain
-    knowledge that crossed both, which is necessarily public).
+    Layer 2 (5 ch): public facts about my own live pieces. Kill counts
+    and revealed identities use the two opponents' views. An engineer
+    attack must be known to the defender, since two opponent flags can
+    come from different private casualties.
 
     All channels are binary (0/1).
 
@@ -1469,7 +1467,7 @@ def _write_combat_memory(
         mx = lx[mine_mask]
         my = ly[mine_mask]
 
-        # Two opponents (seat ± 1).  AND-aggregate to keep only public info.
+        # Two opponents (seat ± 1) for kill counts and revealed identities.
         left_opp  = (observer_val + 1) % 4
         right_opp = (observer_val + 3) % 4
 
@@ -1500,11 +1498,10 @@ def _write_combat_memory(
             ix = np.where(public_isg)[0]
             out_my_is_gongb[0, my[ix], mx[ix]] = 1.0
 
-        # Only knowledge shared by both opponents can be treated as public.
-        # The attacker's owner knowing its private type is not a public reveal.
-        l_atk = cm.attacked_by_known_gongb[left_opp,  mpids]
-        r_atk = cm.attacked_by_known_gongb[right_opp, mpids]
-        public_attacked_by_gongb = l_atk & r_atk
+        # For my defenders, only a public reveal can identify an attacking
+        # engineer to me. The opponents' private flags may refer to two
+        # different attacks, so intersecting those flags would leak identity.
+        public_attacked_by_gongb = cm.attacked_by_known_gongb[observer_val, mpids]
         zero_x = state.zero_x[mpids]
         zero_y = state.zero_y[mpids]
         mc = state.move_count_arr[mpids]

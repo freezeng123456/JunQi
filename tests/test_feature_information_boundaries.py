@@ -4,7 +4,7 @@ import pytest
 
 from junqi_core.info_model import BeliefTensor
 from junqi_core.move_gen import PieceRef
-from junqi_core.observation import build_observation, CHANNEL_LAYOUT, GLOBAL_LAYOUT
+from junqi_core.observation import build_observation, CHANNEL_LAYOUT, GLOBAL_LAYOUT, ObservationBuilder
 from junqi_core.rules import Event, PieceType, Seat, ShowMode
 from junqi_core.state import Action, GameState, SeatInfo
 
@@ -97,16 +97,59 @@ def test_native_rollout_rejects_unsupported_visibility_before_allocation():
         GpuRollout(1, show_mode=ShowMode.HALF_DARK)
 
 
+def rear_guard_attacks(attacker, east_src=(7, 15)):
+    """West and East lose pieces to the same stationary South guard."""
+    target = (6, 15)
+    pieces = {
+        target: PieceRef(Seat.SOUTH, PieceType.LIANZH),
+        (6, 14): PieceRef(Seat.WEST, attacker),
+        east_src: PieceRef(Seat.EAST, attacker),
+        (5, 6): PieceRef(Seat.WEST, PieceType.PAIZH),
+        (10, 5): PieceRef(Seat.NORTH, PieceType.PAIZH),
+        (11, 8): PieceRef(Seat.EAST, PieceType.PAIZH),
+    }
+    state = GameState(pieces=pieces, turn=Seat.WEST, move_counter=0,
+                      moves_since_last_combat=0, info={s: SeatInfo() for s in Seat},
+                      terminated=False, winner_team=None, draw=False, show_mode=ShowMode.DARK)
+    # Hand-built positions have no zero_board.
+    pid = state.pieces[target].piece_id
+    state.zero_x[pid], state.zero_y[pid] = target
+    for seat, src, dst in ((Seat.WEST, (6, 14), target),
+                           (Seat.NORTH, (10, 5), (9, 5)),
+                           (Seat.EAST, east_src, target)):
+        state, result = state.step(Action(seat=seat, src=src, dst=dst))
+        assert result.event is (Event.KILLED if dst == target else Event.MOVE)
+    return state
+
+
+def test_two_private_engineer_attacks_do_not_disclose_casualties_to_defender():
+    builder = ObservationBuilder(include_global=False, identity_encoding="known_only")
+    observations = []
+    for attacker in (PieceType.GONGB, PieceType.PAIZH):
+        state = rear_guard_attacks(attacker)
+        pid = state.pieces[(6, 15)].piece_id
+        engineer = attacker is PieceType.GONGB
+        np.testing.assert_array_equal(state.combat_memory.attacked_by_known_gongb[:, pid],
+                                      [False, engineer, False, engineer])
+        for seat in (Seat.WEST, Seat.EAST):
+            # Both attackers know their own casualty. South's guard is the
+            # only piece with a back-row starting square in this fixture.
+            obs = builder.build(state, None, seat)
+            assert obs.spatial[CHANNEL_LAYOUT["cm_dilei_candidate"]].sum() == int(not engineer)
+        obs = builder.build(state, None, Seat.SOUTH)
+        assert obs.spatial[CHANNEL_LAYOUT["cm_my_dilei_candidate"], 15, 6].item() == 1.0
+        observations.append(obs.spatial.copy())
+    np.testing.assert_array_equal(*observations)
+
+
 def test_public_engineer_attack_removes_own_mine_candidate():
-    state = position(PieceType.PAIZH, PieceType.LIANZH)
-    pid = state.pieces[(2, 7)].piece_id
-    # Project a stationary back-row identity with public attacked-by-engineer memory.
-    state.zero_x[pid], state.zero_y[pid] = 6, 15
-    for opponent in (Seat.SOUTH.left_side_enemy, Seat.SOUTH.right_side_enemy):
-        state.combat_memory.attacked_by_known_gongb[opponent.value, pid] = True
-    belief = BeliefTensor.initial(state, Seat.SOUTH)
-    obs = build_observation(state, belief, Seat.SOUTH)
-    assert obs.spatial[CHANNEL_LAYOUT['cm_my_dilei_candidate'], 7, 2].item() == 0.0
+    # The second attacker turns on a railway, publicly identifying an engineer.
+    state = rear_guard_attacks(PieceType.GONGB, east_src=(8, 11))
+    pid = state.pieces[(6, 15)].piece_id
+    assert state.combat_memory.attacked_by_known_gongb[:, pid].all()
+    builder = ObservationBuilder(include_global=False, identity_encoding="known_only")
+    obs = builder.build(state, None, Seat.SOUTH)
+    assert obs.spatial[CHANNEL_LAYOUT["cm_my_dilei_candidate"], 15, 6].item() == 0.0
 
 
 @pytest.mark.parametrize('observer', list(Seat))

@@ -74,7 +74,7 @@ Layer 1 (45 ch, projected to enemy alive pieces in observer view):
 Layer 2 (5 ch, theory-of-mind, projected to my own alive pieces):
     cm_my_kill_count_ge    [3]   any single opponent's view of my kill count
     cm_my_is_gongb         [1]   AND of two opponents' is_gongb (= public path or public-mine capture)
-    cm_my_dilei_candidate  [1]   based on AND of two opponents' attacked_by_known_gongb
+    cm_my_dilei_candidate  [1]   based on publicly identified attacks in the defender's own row
 
 Layer 3 (46 ch, ADR-129 v5; projected to enemy alive pieces):
     cm_kill_mine_count     [12]  per-type COUNT (popcount of direct ∩ type mask)/3

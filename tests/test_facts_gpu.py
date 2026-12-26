@@ -12,7 +12,7 @@ from junqi_rl.env import JunqiEnv
 from junqi_rl.env_gpu import _pack_state_arrays
 from junqi_rl.gpu_rollout import GpuRollout
 from tests.test_gpu_obs_parity import _pack_combat_memory, _advance_env
-from tests.test_feature_information_boundaries import position
+from tests.test_feature_information_boundaries import position, rear_guard_attacks
 
 @pytest.mark.parametrize('mode', list(ShowMode))
 def test_known_only_cpu_cuda_parity_with_public_reveals(mode):
@@ -30,6 +30,10 @@ def test_known_only_cpu_cuda_parity_with_public_reveals(mode):
     envs[0]._state = st
     envs[1].state.combat_memory.is_gongb[:, 37] = True
     envs[2].state._set_flag_revealed(Seat.WEST)
+    if mode is ShowMode.DARK:
+        # Two private engineer attacks versus an attack with a public rail turn.
+        envs[3]._state = rear_guard_attacks(PieceType.GONGB)
+        envs[4]._state = rear_guard_attacks(PieceType.GONGB, east_src=(8, 11))
     state = cuda.DeviceGameStateBatch(len(envs))
     state.copy_from_host(_pack_state_arrays(envs))
     state.cm_copy_from_host(*_pack_combat_memory(envs))
